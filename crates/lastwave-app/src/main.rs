@@ -37,11 +37,85 @@ mod views;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/rustwave-logo.png");
 
-fn main() -> iced::Result {
-    tracing_subscriber::fmt()
-        .with_env_filter("rustwave=info,lastwave=info,warn")
-        .init();
+struct LeanTokioExecutor(tokio::runtime::Runtime);
 
+impl iced::Executor for LeanTokioExecutor {
+    fn new() -> Result<Self, std::io::Error> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .max_blocking_threads(6)
+            .thread_name("rw-io")
+            .enable_all()
+            .build()
+            .map(Self)
+    }
+
+    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        let _ = self.0.spawn(future);
+    }
+
+    fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.0.enter();
+        f()
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_glibc_arenas() {
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    // M_ARENA_MAX = -8: limit glibc malloc arenas to 2 to avoid multi-thread arena RSS bloat.
+    unsafe {
+        let _ = mallopt(-8, 2);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_glibc_arenas() {}
+
+fn is_hw_vulkan_icd_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".json")
+        && !lower.contains("lvp")
+        && !lower.contains("lavapipe")
+        && !lower.contains("swiftshader")
+}
+
+#[cfg(target_os = "linux")]
+fn has_hardware_vulkan_icd() -> bool {
+    let has_dri_render = std::fs::read_dir("/dev/dri")
+        .ok()
+        .map(|it| {
+            it.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("renderD"))
+            })
+        })
+        .unwrap_or(false);
+    if !has_dri_render {
+        return false;
+    }
+    for dir in [
+        "/usr/share/vulkan/icd.d",
+        "/etc/vulkan/icd.d",
+        "/usr/local/share/vulkan/icd.d",
+        "/run/opengl-driver/share/vulkan/icd.d",
+    ] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if is_hw_vulkan_icd_name(&e.file_name().to_string_lossy()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn launch_app() -> iced::Result {
     let icon = iced::window::icon::from_file_data(APP_ICON_PNG, None).ok();
     #[cfg(target_os = "linux")]
     let platform_specific = iced::window::settings::PlatformSpecific {
@@ -52,6 +126,7 @@ fn main() -> iced::Result {
     let platform_specific = iced::window::settings::PlatformSpecific::default();
 
     iced::application("RustWave", LastWaveApp::update, LastWaveApp::view)
+        .executor::<LeanTokioExecutor>()
         .subscription(LastWaveApp::subscription)
         .theme(LastWaveApp::theme)
         .scale_factor(LastWaveApp::scale_factor)
@@ -63,6 +138,46 @@ fn main() -> iced::Result {
             ..Default::default()
         })
         .run_with(LastWaveApp::new)
+}
+
+fn main() -> iced::Result {
+    tune_glibc_arenas();
+    tracing_subscriber::fmt()
+        .with_env_filter("rustwave=info,lastwave=info,warn")
+        .init();
+
+    #[cfg(target_os = "linux")]
+    let auto_vulkan = {
+        let explicit = std::env::var_os("WGPU_BACKEND").is_some()
+            || std::env::var_os("ICED_BACKEND").is_some();
+        if std::env::var_os("WGPU_POWER_PREFERENCE").is_none() {
+            // Single-thread startup before executor/wgpu initialization.
+            unsafe {
+                std::env::set_var("WGPU_POWER_PREFERENCE", "low");
+            }
+        }
+        if !explicit && has_hardware_vulkan_icd() {
+            // Selecting Vulkan directly avoids probing GLES (libgallium + libLLVM, ~110 MB RSS).
+            unsafe {
+                std::env::set_var("WGPU_BACKEND", "vulkan");
+            }
+            true
+        } else {
+            false
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let auto_vulkan = false;
+
+    let res = launch_app();
+    #[cfg(target_os = "linux")]
+    if res.is_err() && auto_vulkan {
+        unsafe {
+            std::env::remove_var("WGPU_BACKEND");
+        }
+        return launch_app();
+    }
+    res
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3214,6 +3329,14 @@ fn downscale_artwork(bytes: Vec<u8>) -> ArtworkPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_software_vulkan_icds() {
+        assert!(is_hw_vulkan_icd_name("intel_icd.x86_64.json"));
+        assert!(is_hw_vulkan_icd_name("radeon_icd.x86_64.json"));
+        assert!(!is_hw_vulkan_icd_name("lvp_icd.x86_64.json"));
+        assert!(!is_hw_vulkan_icd_name("lavapipe.json"));
+    }
 
     #[test]
     fn compacts_googleusercontent_artwork_urls() {
