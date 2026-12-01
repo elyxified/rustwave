@@ -130,6 +130,9 @@ impl SpotifyPlaylistContent {
                 .map(|t| PlaylistLinkRow {
                     title: t.title.clone(),
                     artist: t.artist.clone(),
+                    album: t.album.clone(),
+                    artwork_url: t.artwork_url.clone(),
+                    duration_secs: t.duration_secs,
                 })
                 .collect(),
         }
@@ -438,7 +441,20 @@ impl SpotifyAuth {
         now_ms() / 1000
     }
 
-    async fn fetch_player_bundles(&self, max_bundles: usize) -> Vec<String> {
+    fn push_unique_secret(
+        out: &mut Vec<SpotifySecret>,
+        seen: &mut HashSet<String>,
+        s: SpotifySecret,
+    ) {
+        let k = format!("{}:{}", s.version, s.value);
+        if seen.insert(k) {
+            out.push(s);
+        }
+    }
+
+    /// Streams web-player JS bundles one by one, extracting hashes and TOTP secrets
+    /// without buffering multiple megabyte scripts in RAM simultaneously.
+    async fn scan_player_bundles(&self, max_bundles: usize, stop_when_ready: bool) -> Vec<SpotifySecret> {
         let Ok(page_resp) = self
             .http
             .get(ORIGIN)
@@ -469,7 +485,9 @@ impl SpotifyAuth {
                 }
             }
         }
-        let mut bodies = Vec::new();
+        drop(html);
+
+        let mut secrets = Vec::new();
         for u in urls {
             if let Ok(r) = self
                 .http
@@ -481,14 +499,25 @@ impl SpotifyAuth {
             {
                 if r.status().is_success() {
                     if let Ok(txt) = r.text().await {
-                        let mut g = self.cache.lock();
-                        extract_query_hashes_from_script(&txt, &mut g.live_hashes);
-                        bodies.push(txt);
+                        {
+                            let mut g = self.cache.lock();
+                            extract_query_hashes_from_script(&txt, &mut g.live_hashes);
+                        }
+                        secrets.extend(extract_player_secrets_from_script(&txt));
                     }
                 }
             }
+            if stop_when_ready && !secrets.is_empty() {
+                let g = self.cache.lock();
+                let has_core_hashes = g.live_hashes.contains_key("fetchPlaylist")
+                    && g.live_hashes.contains_key("libraryV3");
+                if has_core_hashes {
+                    break;
+                }
+            }
         }
-        bodies
+        secrets.sort_by(|a, b| b.version.cmp(&a.version));
+        secrets
     }
 
     async fn player_secrets(&self) -> Vec<SpotifySecret> {
@@ -498,12 +527,7 @@ impl SpotifyAuth {
                 return cached;
             }
         }
-        let bodies = self.fetch_player_bundles(12).await;
-        let mut secrets = Vec::new();
-        for body in bodies {
-            secrets.extend(extract_player_secrets_from_script(&body));
-        }
-        secrets.sort_by(|a, b| b.version.cmp(&a.version));
+        let secrets = self.scan_player_bundles(8, true).await;
         if !secrets.is_empty() {
             self.cache.lock().live_secrets = Some((now_ms(), secrets.clone()));
         }
@@ -526,35 +550,16 @@ impl SpotifyAuth {
         Vec::new()
     }
 
-    async fn secret_candidates(&self, remembered_raw: &str) -> Vec<SpotifySecret> {
+    fn fast_secret_candidates(remembered_raw: &str) -> (Vec<SpotifySecret>, HashSet<String>) {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        fn push_unique(
-            out: &mut Vec<SpotifySecret>,
-            seen: &mut HashSet<String>,
-            s: SpotifySecret,
-        ) {
-            let k = format!("{}:{}", s.version, s.value);
-            if seen.insert(k) {
-                out.push(s);
-            }
-        }
-
         if let Some(s) = decode_stored_secret(remembered_raw) {
-            push_unique(&mut out, &mut seen, s);
-        }
-        for s in self.player_secrets().await {
-            push_unique(&mut out, &mut seen, s);
-        }
-        if out.len() < MAX_SECRET_ATTEMPTS {
-            for s in self.read_remote_secret_dict().await {
-                push_unique(&mut out, &mut seen, s);
-            }
+            Self::push_unique_secret(&mut out, &mut seen, s);
         }
         for s in fallback_secrets() {
-            push_unique(&mut out, &mut seen, s);
+            Self::push_unique_secret(&mut out, &mut seen, s);
         }
-        out
+        (out, seen)
     }
 
     async fn request_personal_token(
@@ -582,6 +587,46 @@ impl SpotifyAuth {
         resp.json::<Value>().await.ok()
     }
 
+    async fn try_secrets(
+        &self,
+        cookie: &str,
+        client_secs: u64,
+        server_secs: u64,
+        secrets: Vec<SpotifySecret>,
+        saw_answer: &mut bool,
+    ) -> Option<String> {
+        for secret in secrets {
+            let key = xor_secret_key(&secret);
+            let otp_client = generate_otp(&key, client_secs);
+            let otp_server = generate_otp(&key, server_secs);
+            for reason in ["transport", "init"] {
+                let Some(json) = self
+                    .request_personal_token(cookie, &otp_client, &otp_server, secret.version, reason)
+                    .await
+                else {
+                    continue;
+                };
+                *saw_answer = true;
+                let is_anon = json.get("isAnonymous").and_then(Value::as_bool) == Some(true);
+                let token = json.get("accessToken").and_then(Value::as_str).unwrap_or("");
+                if !is_anon && token.len() >= MIN_PERSONAL_TOKEN_LEN {
+                    let exp_ms = json
+                        .get("accessTokenExpirationTimestampMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| now_ms() + 3_600_000);
+                    let encoded_secret = encode_stored_secret(&secret);
+                    let mut g = self.cache.lock();
+                    g.sp_dc = cookie.to_string();
+                    g.personal_token = Some(token.to_string());
+                    g.personal_exp_ms = exp_ms;
+                    g.remembered_secret = encoded_secret.clone();
+                    return Some(encoded_secret);
+                }
+            }
+        }
+        None
+    }
+
     /// Exchanges `sp_dc` for a personal Web Player token and reports status plus any updated OTP secret JSON.
     pub async fn verify_and_connect(
         &self,
@@ -595,37 +640,39 @@ impl SpotifyAuth {
 
         let server_secs = self.server_seconds(&cookie).await;
         let client_secs = now_ms() / 1000;
-        let secrets = self.secret_candidates(remembered_secret).await;
         let mut saw_answer = false;
 
-        for secret in secrets.into_iter().take(MAX_SECRET_ATTEMPTS) {
-            let key = xor_secret_key(&secret);
-            let otp_client = generate_otp(&key, client_secs);
-            let otp_server = generate_otp(&key, server_secs);
-            for reason in ["transport", "init"] {
-                let Some(json) = self
-                    .request_personal_token(&cookie, &otp_client, &otp_server, secret.version, reason)
-                    .await
-                else {
-                    continue;
-                };
-                saw_answer = true;
-                let is_anon = json.get("isAnonymous").and_then(Value::as_bool) == Some(true);
-                let token = json.get("accessToken").and_then(Value::as_str).unwrap_or("");
-                if !is_anon && token.len() >= MIN_PERSONAL_TOKEN_LEN {
-                    let exp_ms = json
-                        .get("accessTokenExpirationTimestampMs")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_else(|| now_ms() + 3_600_000);
-                    let encoded_secret = encode_stored_secret(&secret);
-                    let mut g = self.cache.lock();
-                    g.sp_dc = cookie;
-                    g.personal_token = Some(token.to_string());
-                    g.personal_exp_ms = exp_ms;
-                    g.remembered_secret = encoded_secret.clone();
-                    return (SpotifySessionCheck::Ok, Some(encoded_secret));
-                }
+        // Try remembered and built-in secrets first so cold starts skip downloading multi-MB JS bundles.
+        let (fast_list, mut tried) = Self::fast_secret_candidates(remembered_secret);
+        let fast_batch: Vec<SpotifySecret> = fast_list.into_iter().take(MAX_SECRET_ATTEMPTS).collect();
+        if let Some(encoded_secret) = self
+            .try_secrets(&cookie, client_secs, server_secs, fast_batch, &mut saw_answer)
+            .await
+        {
+            return (SpotifySessionCheck::Ok, Some(encoded_secret));
+        }
+
+        // Only fetch remote web-player bundles or secret dict when fast secrets failed.
+        let mut fallback_remote = Vec::new();
+        for s in self.player_secrets().await {
+            Self::push_unique_secret(&mut fallback_remote, &mut tried, s);
+        }
+        if fallback_remote.is_empty() {
+            for s in self.read_remote_secret_dict().await {
+                Self::push_unique_secret(&mut fallback_remote, &mut tried, s);
             }
+        }
+        if let Some(encoded_secret) = self
+            .try_secrets(
+                &cookie,
+                client_secs,
+                server_secs,
+                fallback_remote.into_iter().take(MAX_SECRET_ATTEMPTS).collect(),
+                &mut saw_answer,
+            )
+            .await
+        {
+            return (SpotifySessionCheck::Ok, Some(encoded_secret));
         }
 
         if saw_answer {
@@ -741,7 +788,7 @@ impl SpotifyAuth {
             }
         }
         if force_refresh {
-            let _ = self.fetch_player_bundles(10).await;
+            let _ = self.scan_player_bundles(8, false).await;
             if let Some(h) = self.cache.lock().live_hashes.get(operation).cloned() {
                 return h;
             }
@@ -1124,6 +1171,7 @@ impl SpotifyWebApi {
             .fetch_playlist_content(sp_dc, remembered_secret, device_id, playlist_id)
             .await?;
         let page = content.into_link_page();
+        drop(content);
         import_playlist_page(innertube, db, page).await
     }
 }

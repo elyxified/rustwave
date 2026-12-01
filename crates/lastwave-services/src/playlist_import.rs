@@ -32,6 +32,12 @@ impl PlaylistLinkSource {
 pub struct PlaylistLinkRow {
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub artwork_url: String,
+    #[serde(default)]
+    pub duration_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +77,13 @@ static APPLE_SCHEMA_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TITLE_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
+static LINK_IMPORT_HTTP: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(4)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+});
 
 const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -177,6 +190,9 @@ pub fn parse_spotify_embed(html: &str, fallback_title: &str) -> PlaylistLinkPage
                         page.rows.push(PlaylistLinkRow {
                             title: clean_name,
                             artist,
+                            album: String::new(),
+                            artwork_url: String::new(),
+                            duration_secs: 0,
                         });
                     }
                 }
@@ -231,7 +247,13 @@ pub fn parse_apple_page(html: &str) -> PlaylistLinkPage {
                             let tt = t.trim().to_string();
                             let aa = a.trim().to_string();
                             if !tt.is_empty() && seen.insert(format!("{}|{}", tt.to_lowercase(), aa.to_lowercase())) {
-                                rows.push(PlaylistLinkRow { title: tt, artist: aa });
+                                rows.push(PlaylistLinkRow {
+                                    title: tt,
+                                    artist: aa,
+                                    album: String::new(),
+                                    artwork_url: String::new(),
+                                    duration_secs: 0,
+                                });
                             }
                         }
                         for v in map.values() {
@@ -260,6 +282,9 @@ pub fn parse_apple_page(html: &str) -> PlaylistLinkPage {
                                 rows.push(PlaylistLinkRow {
                                     title: tt,
                                     artist: String::new(),
+                                    album: String::new(),
+                                    artwork_url: String::new(),
+                                    duration_secs: 0,
                                 });
                             }
                         }
@@ -280,7 +305,7 @@ pub async fn fetch_spotify_playlist(url_or_id: &str) -> Result<PlaylistLinkPage>
     if url_or_id.trim().to_uppercase().starts_with("RD") {
         bail!("Mixes and radio cannot be imported. Paste a playlist link instead.");
     }
-    let http = Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let http = &*LINK_IMPORT_HTTP;
 
     let mut id = extract_playlist_id(url_or_id, PlaylistLinkSource::Spotify);
     if id.is_none() && url_or_id.to_lowercase().contains("spotify.link") {
@@ -326,7 +351,7 @@ pub async fn fetch_apple_playlist(url_or_id: &str) -> Result<PlaylistLinkPage> {
         bail!("That does not look like a public Apple Music playlist link.");
     };
 
-    let http = Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let http = &*LINK_IMPORT_HTTP;
     let html = http
         .get(&target)
         .header("User-Agent", DESKTOP_UA)
@@ -394,49 +419,90 @@ pub async fn import_playlist_page(
     db: &AppDatabase,
     page: PlaylistLinkPage,
 ) -> Result<ImportedPlaylistReport> {
+    const MATCH_CACHE_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
     let source = page.source;
     let total_rows = page.rows.len();
-    let mut matched_tracks: Vec<PlayableTrack> = Vec::new();
+    let pairs: Vec<(String, String)> = page
+        .rows
+        .iter()
+        .map(|r| (r.title.clone(), r.artist.clone()))
+        .collect();
+    let cached_map = db.lookup_match_cache_batch(&pairs, MATCH_CACHE_TTL_MS);
 
-    // Bounded fan-out (5 rows concurrently) matching Spotify/Apple rows to YouTube Music.
-    for chunk in page.rows.chunks(5) {
+    let mut slots: Vec<Option<PlayableTrack>> = vec![None; total_rows];
+    let mut uncached: Vec<(usize, PlaylistLinkRow)> = Vec::new();
+    for (idx, row) in page.rows.into_iter().enumerate() {
+        let key = AppDatabase::match_cache_key(&row.title, &row.artist);
+        if let Some(mut hit) = cached_map.get(&key).cloned() {
+            if !row.title.is_empty() {
+                hit.title = row.title;
+            }
+            if !row.artist.is_empty() {
+                hit.artist = row.artist;
+            }
+            if hit.album.is_empty() && !row.album.is_empty() {
+                hit.album = row.album;
+            }
+            if hit.artwork_url.is_empty() && !row.artwork_url.is_empty() {
+                hit.artwork_url = row.artwork_url;
+            }
+            if hit.duration_ms == 0 && row.duration_secs > 0 {
+                hit.duration_ms = row.duration_secs * 1000;
+            }
+            slots[idx] = Some(hit);
+        } else {
+            uncached.push((idx, row));
+        }
+    }
+
+    let mut new_cache_rows: Vec<(String, String, PlayableTrack)> = Vec::new();
+
+    // Bounded fan-out (4 rows concurrently) matching cache-missed rows against YouTube Music.
+    for chunk in uncached.chunks(4) {
         let mut set = tokio::task::JoinSet::new();
-        for (idx, row) in chunk.iter().enumerate() {
+        for (slot_idx, row) in chunk {
             let yt = innertube.clone();
-            let title = row.title.clone();
-            let artist = row.artist.clone();
+            let slot_idx = *slot_idx;
+            let row = row.clone();
             set.spawn(async move {
-                let query = if artist.is_empty() {
-                    title.clone()
+                let query = if row.artist.is_empty() {
+                    row.title.clone()
                 } else {
-                    format!("{artist} {title}")
+                    format!("{} {}", row.artist, row.title)
                 };
                 let songs = yt.search_songs(&query).await.ok()?;
-                let best = songs
-                    .into_iter()
-                    .max_by_key(|cand| score_track_candidate(&title, &artist, 0, cand))?;
+                let best = songs.into_iter().max_by_key(|cand| {
+                    score_track_candidate(&row.title, &row.artist, row.duration_secs, cand)
+                })?;
                 let mut track = best;
-                if !title.is_empty() {
-                    track.title = title;
+                let cache_title = row.title.clone();
+                let cache_artist = row.artist.clone();
+                if !row.title.is_empty() {
+                    track.title = row.title;
                 }
-                if !artist.is_empty() {
-                    track.artist = artist;
+                if !row.artist.is_empty() {
+                    track.artist = row.artist;
                 }
-                Some((idx, track))
+                if track.album.is_empty() && !row.album.is_empty() {
+                    track.album = row.album;
+                }
+                if track.artwork_url.is_empty() && !row.artwork_url.is_empty() {
+                    track.artwork_url = row.artwork_url;
+                }
+                Some((slot_idx, cache_title, cache_artist, track))
             });
         }
 
-        let mut chunk_hits: Vec<(usize, PlayableTrack)> = Vec::new();
         while let Some(res) = set.join_next().await {
-            if let Ok(Some(pair)) = res {
-                chunk_hits.push(pair);
+            if let Ok(Some((slot_idx, raw_t, raw_a, track))) = res {
+                new_cache_rows.push((raw_t, raw_a, track.clone()));
+                slots[slot_idx] = Some(track);
             }
         }
-        chunk_hits.sort_by_key(|(i, _)| *i);
-        for (_, t) in chunk_hits {
-            matched_tracks.push(t);
-        }
     }
+
+    db.save_match_cache_batch(&new_cache_rows);
+    let matched_tracks: Vec<PlayableTrack> = slots.into_iter().flatten().collect();
 
     if matched_tracks.is_empty() {
         bail!("Could not match any tracks from {} playlist on YouTube Music.", source.label());

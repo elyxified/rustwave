@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use iced::widget::canvas::{self, gradient, Canvas, Frame, Path, Stroke};
-use iced::widget::text::Span;
+use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
     Column, Row, Space, button, column, container, horizontal_space, image as iced_image,
     mouse_area, pick_list, rich_text, row, scrollable, slider, span, stack, text, text_input,
@@ -26,8 +28,14 @@ use crate::theme::{
     resize_handle_style, scrollable_style, slider_style,
 };
 use crate::{
-    DetailView, LastWaveApp, Message, ResizeTarget, RightPanelKind, SearchFilter, format_ms,
+    DetailView, LastWaveApp, Message, ResizeTarget, RightPanelKind, SearchFilter, TrackQueue,
+    format_ms,
 };
+
+const TRACK_ROW_HEIGHT: f32 = 58.0;
+const TRACK_ROW_SPACING: f32 = 6.0;
+const TRACK_ROW_PITCH: f32 = TRACK_ROW_HEIGHT + TRACK_ROW_SPACING;
+const VIRTUAL_THRESHOLD: usize = 24;
 
 fn pill_fg(c: UiColors, filled: bool) -> Color {
     if filled {
@@ -715,107 +723,11 @@ impl LastWaveApp {
         }
     }
 
-    fn view_track_row_owned(
-        &self,
-        c: UiColors,
-        track: PlayableTrack,
-        queue: Vec<PlayableTrack>,
-        idx: usize,
-    ) -> Element<'_, Message> {
-        let is_current = self
-            .snap
-            .current
-            .as_ref()
-            .map(|cur| cur.queue_key() == track.queue_key())
-            .unwrap_or(false);
-
-        let art = self.artwork_widget(c, &track.artwork_url, 42.0);
-        let dur = if track.duration_ms > 0 {
-            format_ms(track.duration_ms)
-        } else {
-            String::new()
-        };
-        let subtitle = if track.album.is_empty() {
-            track.artist.clone()
-        } else {
-            format!("{} · {}", track.artist, track.album)
-        };
-        let title_str = track.title.clone();
-        let has_video = !track.video_id.is_empty();
-        let title_color = if is_current { c.success } else { c.text_primary };
-
-        let play_btn = button(
-            row![
-                art,
-                column![
-                    text(title_str).size(14).color(title_color),
-                    text(subtitle).size(12).color(c.text_secondary),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                text(dur).size(12).color(c.text_tertiary),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([8, 10])
-        .on_press(Message::PlayTrack(track.clone(), queue.clone(), idx))
-        .style(card_button_style(c));
-
-        let liked = self.is_liked(&track);
-        let like_btn = button(ui_icon(
-            if liked {
-                IconKind::HeartFilled
-            } else {
-                IconKind::HeartOutline
-            },
-            14.0,
-            if liked { c.accent } else { c.text_tertiary },
-        ))
-        .padding([5, 8])
-        .on_press(Message::ToggleLike(track.clone()))
-        .style(nav_button_style(c, liked));
-
-        let queue_btn = button(text("+Q").size(11))
-            .padding([6, 8])
-            .on_press(Message::QueueTrack(track.clone()))
-            .style(pill_button_style(c, false));
-
-        let save_btn = button(text("Save").size(11))
-            .padding([6, 8])
-            .on_press(Message::AddTrackToFirstPlaylist(track.clone()))
-            .style(pill_button_style(c, false));
-
-        let menu_btn = button(ui_icon(IconKind::MoreDots, 15.0, c.text_primary))
-            .padding([5, 9])
-            .on_press(Message::OpenTrackMenu(track.clone(), queue.clone(), idx))
-            .style(pill_button_style(c, false));
-
-        let mut row_el = row![play_btn, like_btn, queue_btn, save_btn]
-            .spacing(6)
-            .align_y(Alignment::Center);
-
-        if has_video {
-            row_el = row_el.push(
-                button(text("DL").size(11))
-                    .padding([6, 8])
-                    .on_press(Message::DownloadTrack(track.clone()))
-                    .style(pill_button_style(c, false)),
-            );
-        }
-        row_el = row_el.push(menu_btn);
-
-        mouse_area(row_el)
-            .on_right_press(Message::OpenTrackMenu(track, queue, idx))
-            .into()
-    }
-
     fn view_track_row<'a>(
         &'a self,
         c: UiColors,
         track: &'a PlayableTrack,
-        queue: &'a [PlayableTrack],
+        queue: &TrackQueue,
         idx: usize,
     ) -> Element<'a, Message> {
         let is_current = self
@@ -837,17 +749,22 @@ impl LastWaveApp {
             row![
                 art,
                 column![
-                    text(&track.title).size(14).color(title_color),
+                    text(&track.title)
+                        .size(14)
+                        .color(title_color)
+                        .wrapping(Wrapping::None),
                     text(if track.album.is_empty() {
                         track.artist.clone()
                     } else {
                         format!("{} · {}", track.artist, track.album)
                     })
                     .size(12)
-                    .color(c.text_secondary),
+                    .color(c.text_secondary)
+                    .wrapping(Wrapping::None),
                 ]
                 .spacing(2)
-                .width(Length::Fill),
+                .width(Length::Fill)
+                .clip(true),
                 text(dur).size(12).color(c.text_tertiary),
             ]
             .spacing(12)
@@ -855,7 +772,7 @@ impl LastWaveApp {
         )
         .width(Length::Fill)
         .padding([8, 10])
-        .on_press(Message::PlayTrack(track.clone(), queue.to_vec(), idx))
+        .on_press(Message::PlayTrack(Arc::clone(queue), idx))
         .style(card_button_style(c));
 
         let liked = self.is_liked(track);
@@ -884,7 +801,7 @@ impl LastWaveApp {
 
         let menu_btn = button(ui_icon(IconKind::MoreDots, 15.0, c.text_primary))
             .padding([5, 9])
-            .on_press(Message::OpenTrackMenu(track.clone(), queue.to_vec(), idx))
+            .on_press(Message::OpenTrackMenu(Arc::clone(queue), idx))
             .style(pill_button_style(c, false));
 
         let mut row_el = row![play_btn, like_btn, queue_btn, save_btn]
@@ -901,8 +818,69 @@ impl LastWaveApp {
         }
         row_el = row_el.push(menu_btn);
 
-        mouse_area(row_el)
-            .on_right_press(Message::OpenTrackMenu(track.clone(), queue.to_vec(), idx))
+        container(
+            mouse_area(row_el)
+                .on_right_press(Message::OpenTrackMenu(Arc::clone(queue), idx)),
+        )
+        .height(Length::Fixed(TRACK_ROW_HEIGHT))
+        .width(Length::Fill)
+        .clip(true)
+        .into()
+    }
+
+    fn render_track_list<'a>(&'a self, c: UiColors, queue: &'a TrackQueue) -> Column<'a, Message> {
+        let len = queue.len();
+        if len == 0 {
+            return Column::new();
+        }
+        if len <= VIRTUAL_THRESHOLD {
+            let mut rows = Column::new().spacing(TRACK_ROW_SPACING);
+            for (idx, t) in queue.iter().enumerate() {
+                rows = rows.push(self.view_track_row(c, t, queue, idx));
+            }
+            return rows;
+        }
+
+        let view_h = if self.track_view_h > 80.0 {
+            self.track_view_h
+        } else {
+            (self.window_size.height - 240.0).max(320.0)
+        };
+        let scroll_y = self.track_scroll_y.max(0.0);
+        let first = ((scroll_y / TRACK_ROW_PITCH).floor() as isize - 6).max(0) as usize;
+        let first = first.min(len.saturating_sub(1));
+        let visible_count = (view_h / TRACK_ROW_PITCH).ceil() as usize + 14;
+        let end = (first + visible_count).min(len);
+
+        let top_pad = (first as f32) * TRACK_ROW_PITCH;
+        let bottom_pad = ((len - end) as f32) * TRACK_ROW_PITCH;
+
+        let mut visible_rows = Column::new().spacing(TRACK_ROW_SPACING);
+        for idx in first..end {
+            visible_rows = visible_rows.push(self.view_track_row(c, &queue[idx], queue, idx));
+        }
+
+        let mut wrapper = Column::new().spacing(0);
+        if top_pad > 0.0 {
+            wrapper = wrapper.push(Space::with_height(top_pad));
+        }
+        wrapper = wrapper.push(visible_rows);
+        if bottom_pad > 0.0 {
+            wrapper = wrapper.push(Space::with_height(bottom_pad));
+        }
+        wrapper
+    }
+
+    fn view_track_list_scrollable<'a>(
+        &'a self,
+        c: UiColors,
+        queue: &'a TrackQueue,
+    ) -> Element<'a, Message> {
+        scrollable(self.render_track_list(c, queue))
+            .id(self.track_scroll_id.clone())
+            .on_scroll(Message::TrackListScrolled)
+            .height(Length::Fill)
+            .style(scrollable_style(c))
             .into()
     }
 
@@ -962,45 +940,43 @@ impl LastWaveApp {
             );
         }
 
-        for shelf in &self.home_shelves {
+        for (s_idx, shelf) in self.home_shelves.iter().enumerate() {
             let mut shelf_col = Column::new().spacing(10);
             shelf_col = shelf_col.push(text(&shelf.title).size(18).color(c.text_primary));
-            if !shelf.tracks.is_empty() {
-                for (idx, t) in shelf.tracks.iter().take(6).enumerate() {
-                    shelf_col = shelf_col.push(self.view_track_row(c, t, &shelf.tracks, idx));
+            if let Some((tracks_q, cards_q)) = self.home_shelf_queues.get(s_idx) {
+                if !tracks_q.is_empty() {
+                    for (idx, t) in tracks_q.iter().take(6).enumerate() {
+                        shelf_col = shelf_col.push(self.view_track_row(c, t, tracks_q, idx));
+                    }
                 }
-            }
-            if !shelf.track_cards.is_empty() {
-                let mut cards = Row::new().spacing(10);
-                for (idx, t) in shelf.track_cards.iter().take(8).enumerate() {
-                    let art = self.artwork_widget(c, &t.artwork_url, 120.0);
-                    cards = cards.push(
-                        mouse_area(
-                            button(
-                                column![
-                                    art,
-                                    text(&t.title).size(13).color(c.text_primary),
-                                    text(&t.artist).size(11).color(c.text_secondary),
-                                ]
-                                .spacing(6)
-                                .width(Length::Fixed(136.0)),
+                if !cards_q.is_empty() {
+                    let mut cards = Row::new().spacing(10);
+                    for (idx, t) in cards_q.iter().take(8).enumerate() {
+                        let art = self.artwork_widget(c, &t.artwork_url, 120.0);
+                        cards = cards.push(
+                            mouse_area(
+                                button(
+                                    column![
+                                        art,
+                                        text(&t.title).size(13).color(c.text_primary),
+                                        text(&t.artist).size(11).color(c.text_secondary),
+                                    ]
+                                    .spacing(6)
+                                    .width(Length::Fixed(136.0)),
+                                )
+                                .padding(10)
+                                .on_press(Message::PlayTrack(Arc::clone(cards_q), idx))
+                                .style(card_button_style(c)),
                             )
-                            .padding(10)
-                            .on_press(Message::PlayTrack(t.clone(), shelf.track_cards.clone(), idx))
-                            .style(card_button_style(c)),
-                        )
-                        .on_right_press(Message::OpenTrackMenu(
-                            t.clone(),
-                            shelf.track_cards.clone(),
-                            idx,
-                        )),
+                            .on_right_press(Message::OpenTrackMenu(Arc::clone(cards_q), idx)),
+                        );
+                    }
+                    shelf_col = shelf_col.push(
+                        scrollable(cards)
+                            .direction(scrollable::Direction::Horizontal(Default::default()))
+                            .style(scrollable_style(c)),
                     );
                 }
-                shelf_col = shelf_col.push(
-                    scrollable(cards)
-                        .direction(scrollable::Direction::Horizontal(Default::default()))
-                        .style(scrollable_style(c)),
-                );
             }
             if !shelf.entities.is_empty() {
                 let mut cards = Row::new().spacing(10);
@@ -1099,8 +1075,8 @@ impl LastWaveApp {
 
         if !self.search_results.songs.is_empty() {
             col = col.push(text("Songs").size(18).color(c.text_primary));
-            for (idx, t) in self.search_results.songs.iter().enumerate() {
-                col = col.push(self.view_track_row(c, t, &self.search_results.songs, idx));
+            for (idx, t) in self.search_queue.iter().enumerate() {
+                col = col.push(self.view_track_row(c, t, &self.search_queue, idx));
             }
         }
         if !self.search_results.entities.is_empty() {
@@ -1124,13 +1100,12 @@ impl LastWaveApp {
         c: UiColors,
         album: &'a lastwave_innertube::YouTubeAlbumResult,
     ) -> Element<'a, Message> {
-        let mut col = Column::new().spacing(14);
-        col = col.push(back_pill_btn(c, Message::BackFromDetail));
-        col = col.push(
+        let header = column![
+            back_pill_btn(c, Message::BackFromDetail),
             row![
-                self.artwork_widget(c, &album.artwork_url, 140.0),
+                self.artwork_widget(c, &album.artwork_url, 120.0),
                 column![
-                    text(&album.title).size(24).color(c.text_primary),
+                    text(&album.title).size(22).color(c.text_primary),
                     text(&album.artist).size(14).color(c.text_secondary),
                     text(format!("{} tracks", album.tracks.len()))
                         .size(12)
@@ -1140,11 +1115,12 @@ impl LastWaveApp {
             ]
             .spacing(16)
             .align_y(Alignment::Center),
-        );
-        for (idx, t) in album.tracks.iter().enumerate() {
-            col = col.push(self.view_track_row(c, t, &album.tracks, idx));
-        }
-        scrollable(col).style(scrollable_style(c)).into()
+        ]
+        .spacing(12);
+        column![header, self.view_track_list_scrollable(c, &self.detail_queue)]
+            .spacing(14)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_artist_detail<'a>(
@@ -1152,21 +1128,24 @@ impl LastWaveApp {
         c: UiColors,
         artist: &'a lastwave_innertube::YtArtistPage,
     ) -> Element<'a, Message> {
-        let mut col = Column::new().spacing(14);
-        col = col.push(back_pill_btn(c, Message::BackFromDetail));
-        col = col.push(
+        let header = column![
+            back_pill_btn(c, Message::BackFromDetail),
             row![
-                self.artwork_widget(c, &artist.artwork_url, 120.0),
-                text(&artist.name).size(26).color(c.text_primary),
+                self.artwork_widget(c, &artist.artwork_url, 108.0),
+                column![
+                    text(&artist.name).size(24).color(c.text_primary),
+                    text("Top Songs").size(14).color(c.text_secondary),
+                ]
+                .spacing(4),
             ]
             .spacing(16)
             .align_y(Alignment::Center),
-        );
-        col = col.push(text("Top Songs").size(18).color(c.text_primary));
-        for (idx, t) in artist.songs.iter().enumerate() {
-            col = col.push(self.view_track_row(c, t, &artist.songs, idx));
-        }
-        scrollable(col).style(scrollable_style(c)).into()
+        ]
+        .spacing(12);
+        column![header, self.view_track_list_scrollable(c, &self.detail_queue)]
+            .spacing(14)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_playlist_detail<'a>(
@@ -1174,44 +1153,78 @@ impl LastWaveApp {
         c: UiColors,
         pl: &'a lastwave_innertube::YouTubePlaylistResult,
     ) -> Element<'a, Message> {
-        let mut col = Column::new().spacing(14);
-        col = col.push(back_pill_btn(c, Message::BackFromDetail));
-        col = col.push(
+        let play_all: Element<'a, Message> = if !self.detail_queue.is_empty() {
+            button(icon_label(IconKind::Play, "Play All", 14.0, 13.0, pill_fg(c, true)))
+                .padding([9, 16])
+                .style(pill_button_style(c, true))
+                .on_press(Message::PlayTrack(Arc::clone(&self.detail_queue), 0))
+                .into()
+        } else {
+            Space::new(0, 0).into()
+        };
+        let header = column![
+            back_pill_btn(c, Message::BackFromDetail),
             row![
-                self.artwork_widget(c, &pl.artwork_url, 130.0),
+                self.artwork_widget(c, &pl.artwork_url, 112.0),
                 column![
-                    text(&pl.title).size(24).color(c.text_primary),
+                    text(&pl.title).size(22).color(c.text_primary),
                     text(&pl.author).size(14).color(c.text_secondary),
                     text(format!("{} tracks", pl.tracks.len()))
                         .size(12)
                         .color(c.text_tertiary),
                 ]
-                .spacing(6),
+                .spacing(4)
+                .width(Length::Fill),
+                play_all,
             ]
             .spacing(16)
             .align_y(Alignment::Center),
-        );
-        for (idx, t) in pl.tracks.iter().enumerate() {
-            col = col.push(self.view_track_row(c, t, &pl.tracks, idx));
-        }
-        scrollable(col).style(scrollable_style(c)).into()
+        ]
+        .spacing(12);
+        column![header, self.view_track_list_scrollable(c, &self.detail_queue)]
+            .spacing(14)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_saved_playlist_detail(&self, c: UiColors, id: i64) -> Element<'_, Message> {
-        let mut col = Column::new().spacing(14);
-        col = col.push(back_pill_btn(c, Message::BackFromDetail));
-        if let Some(pl) = self.playlists.iter().find(|p| p.id == id) {
-            col = col.push(text(&pl.title).size(24).color(c.text_primary));
-            col = col.push(
+        let Some(pl) = self.playlists.iter().find(|p| p.id == id) else {
+            return column![back_pill_btn(c, Message::BackFromDetail)]
+                .spacing(14)
+                .into();
+        };
+        let queue = self
+            .saved_playlist_queues
+            .get(&id)
+            .unwrap_or(&self.detail_queue);
+        let play_all: Element<'_, Message> = if !queue.is_empty() {
+            button(icon_label(IconKind::Play, "Play All", 14.0, 13.0, pill_fg(c, true)))
+                .padding([9, 16])
+                .style(pill_button_style(c, true))
+                .on_press(Message::PlayTrack(Arc::clone(queue), 0))
+                .into()
+        } else {
+            Space::new(0, 0).into()
+        };
+        let header = row![
+            back_pill_btn(c, Message::BackFromDetail),
+            column![
+                text(&pl.title).size(22).color(c.text_primary),
                 text(format!("{} · {} tracks", pl.subtitle, pl.tracks.len()))
-                    .size(13)
+                    .size(12)
                     .color(c.text_secondary),
-            );
-            for (idx, t) in pl.tracks.iter().enumerate() {
-                col = col.push(self.view_track_row(c, t, &pl.tracks, idx));
-            }
-        }
-        scrollable(col).style(scrollable_style(c)).into()
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            play_all,
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+
+        column![header, self.view_track_list_scrollable(c, queue)]
+            .spacing(14)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_stats(&self, c: UiColors) -> Element<'_, Message> {
@@ -1307,25 +1320,12 @@ impl LastWaveApp {
         if self.podcast_loading {
             col = col.push(text("Fetching RSS feed...").size(13).color(c.text_secondary));
         }
-        for feed in &self.podcast_feeds {
+        for (feed_idx, feed) in self.podcast_feeds.iter().enumerate() {
             col = col.push(text(&feed.title).size(18).color(c.text_primary));
-            let tracks: Vec<PlayableTrack> = feed
-                .episodes
-                .iter()
-                .map(|ep| PlayableTrack {
-                    title: ep.title.clone(),
-                    artist: feed.title.clone(),
-                    album: "Podcast".into(),
-                    artwork_url: feed.artwork_url.clone(),
-                    video_id: String::new(),
-                    playback_url: ep.audio_url.clone(),
-                    playback_mime_type: "audio/mpeg".into(),
-                    duration_ms: 0,
-                    album_browse_id: String::new(),
-                })
-                .collect();
-            for (idx, t) in tracks.iter().take(15).enumerate() {
-                col = col.push(self.view_track_row_owned(c, t.clone(), tracks.clone(), idx));
+            if let Some(q) = self.podcast_queues.get(feed_idx) {
+                for (idx, t) in q.iter().enumerate() {
+                    col = col.push(self.view_track_row(c, t, q, idx));
+                }
             }
         }
         scrollable(col).style(scrollable_style(c)).into()
@@ -1546,38 +1546,21 @@ impl LastWaveApp {
             .spacing(10),
         );
 
-        if !self.downloaded_tracks.is_empty() {
+        if !self.downloaded_queue.is_empty() {
             col = col.push(text("Downloaded Tracks").size(18).color(c.text_primary));
-            let dl_playable: Vec<PlayableTrack> = self
-                .downloaded_tracks
-                .iter()
-                .map(|d| PlayableTrack {
-                    title: d.title.clone(),
-                    artist: d.artist.clone(),
-                    album: d.album.clone(),
-                    artwork_url: d.artwork_url.clone(),
-                    video_id: String::new(),
-                    playback_url: d.file_path.clone(),
-                    playback_mime_type: String::new(),
-                    duration_ms: d.duration_ms,
-                    album_browse_id: String::new(),
-                })
-                .collect();
-            for (idx, t) in dl_playable.iter().enumerate() {
-                col = col.push(self.view_track_row_owned(c, t.clone(), dl_playable.clone(), idx));
+            for (idx, t) in self.downloaded_queue.iter().take(12).enumerate() {
+                col = col.push(self.view_track_row(c, t, &self.downloaded_queue, idx));
             }
         }
 
         col = col.push(
-            text(format!("Local Files ({})", self.local_tracks.len()))
+            text(format!("Local Files ({})", self.local_queue.len()))
                 .size(18)
                 .color(c.text_primary),
         );
-        for (idx, t) in self.local_tracks.iter().enumerate() {
-            col = col.push(self.view_track_row(c, t, &self.local_tracks, idx));
-        }
+        col = col.push(self.view_track_list_scrollable(c, &self.local_queue));
 
-        scrollable(col).style(scrollable_style(c)).into()
+        col.height(Length::Fill).into()
     }
 
     fn view_jam(&self, c: UiColors) -> Element<'_, Message> {
@@ -2186,7 +2169,7 @@ impl LastWaveApp {
                 ]
                 .spacing(4)
                 .width(Length::Fill),
-                if let Some(first) = self.liked_tracks.first() {
+                if !self.liked_queue.is_empty() {
                     row![
                         button(icon_label(
                             IconKind::Play,
@@ -2198,8 +2181,7 @@ impl LastWaveApp {
                             .padding([10, 18])
                             .style(pill_button_style(c, true))
                             .on_press(Message::PlayTrack(
-                                first.clone(),
-                                self.liked_tracks.clone(),
+                                Arc::clone(&self.liked_queue),
                                 0,
                             )),
                     ]
@@ -2215,7 +2197,7 @@ impl LastWaveApp {
         .style(move |_| box_style(c.surface_raised, c.outline_soft, 14.0));
 
         col = col.push(header_card);
-        if self.liked_tracks.is_empty() {
+        if self.liked_queue.is_empty() {
             col = col.push(
                 container(
                     column![
@@ -2230,12 +2212,10 @@ impl LastWaveApp {
                 .width(Length::Fill)
                 .style(move |_| box_style(c.surface, c.outline_soft, 10.0)),
             );
-        } else {
-            for (idx, t) in self.liked_tracks.iter().enumerate() {
-                col = col.push(self.view_track_row(c, t, &self.liked_tracks, idx));
-            }
+            return scrollable(col).style(scrollable_style(c)).into();
         }
-        scrollable(col).style(scrollable_style(c)).into()
+        col = col.push(self.view_track_list_scrollable(c, &self.liked_queue));
+        col.height(Length::Fill).into()
     }
 
     fn view_now_playing(&self, c: UiColors) -> Element<'_, Message> {
@@ -3341,10 +3321,10 @@ impl LastWaveApp {
     fn view_player_dock(&self, c: UiColors) -> Element<'_, Message> {
         let left: Element<'_, Message> = if let Some(track) = &self.snap.current {
             let liked = self.is_liked(track);
-            let q = if self.snap.queue.is_empty() {
-                vec![track.clone()]
+            let menu_idx = if self.snap.queue.is_empty() {
+                0
             } else {
-                self.snap.queue.clone()
+                self.snap.queue_index
             };
             let toggle_np_msg = if self.nav == NavDestination::NowPlaying {
                 Message::NavBack
@@ -3382,9 +3362,8 @@ impl LastWaveApp {
                 button(ui_icon(IconKind::MoreDots, 15.0, c.text_secondary))
                     .padding([5, 8])
                     .on_press(Message::OpenTrackMenu(
-                        track.clone(),
-                        q,
-                        self.snap.queue_index,
+                        Arc::clone(&self.snap_queue),
+                        menu_idx,
                     ))
                     .style(nav_button_style(c, false)),
             ]
@@ -3711,7 +3690,7 @@ impl LastWaveApp {
         items = items.push(menu_item(
             Some((IconKind::Play, 13.0, c.text_primary)),
             "Play Now".into(),
-            Message::PlayTrack(track.clone(), menu.queue.clone(), menu.index),
+            Message::PlayTrack(Arc::clone(&menu.queue), menu.index),
         ));
         items = items.push(menu_item(
             Some((IconKind::SkipNext, 13.0, c.text_secondary)),

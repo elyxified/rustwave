@@ -51,6 +51,7 @@ impl InnerTubeClient {
     pub fn new() -> Self {
         let http = Client::builder()
             .timeout(std::time::Duration::from_secs(15))
+            .pool_max_idle_per_host(6)
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {

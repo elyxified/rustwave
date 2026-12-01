@@ -522,6 +522,115 @@ impl AppDatabase {
         .flatten()
     }
 
+    pub fn match_cache_key(title: &str, artist: &str) -> String {
+        format!(
+            "{}|{}",
+            title.trim().to_lowercase(),
+            artist.trim().to_lowercase()
+        )
+    }
+
+    /// Batch looks up cached Spotify/Apple -> YouTube track matches under one SQLite lock.
+    pub fn lookup_match_cache_batch(
+        &self,
+        pairs: &[(String, String)],
+        max_age_ms: i64,
+    ) -> HashMap<String, PlayableTrack> {
+        let mut out = HashMap::new();
+        if pairs.is_empty() {
+            return out;
+        }
+        let min_updated = Self::now_ms() - max_age_ms.max(0);
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT video_id, title, artist, album, artwork_url, updated_at_ms, duration_seconds
+             FROM match_cache
+             WHERE key = ?1;",
+        ) else {
+            return out;
+        };
+        for (title, artist) in pairs {
+            let key = Self::match_cache_key(title, artist);
+            if out.contains_key(&key) {
+                continue;
+            }
+            if let Ok(Some(row)) = stmt
+                .query_row([&key], |r| {
+                    let updated_at: i64 = r.get(5)?;
+                    if updated_at < min_updated {
+                        return Ok(None);
+                    }
+                    let vid: String = r.get(0)?;
+                    if vid.is_empty() {
+                        return Ok(None);
+                    }
+                    let dur_s: i64 = r.get(6)?;
+                    Ok(Some(PlayableTrack {
+                        title: r.get(1)?,
+                        artist: r.get(2)?,
+                        album: r.get(3)?,
+                        artwork_url: r.get(4)?,
+                        video_id: vid,
+                        playback_url: String::new(),
+                        playback_mime_type: String::new(),
+                        duration_ms: (dur_s.max(0) as u64) * 1000,
+                        album_browse_id: String::new(),
+                    }))
+                })
+                .optional()
+                .map(|opt| opt.flatten())
+            {
+                out.insert(key, row);
+            }
+        }
+        out
+    }
+
+    /// Persists matched external playlist tracks into `match_cache` in a single transaction.
+    pub fn save_match_cache_batch(&self, entries: &[(String, String, PlayableTrack)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let now = Self::now_ms();
+        let mut conn = self.conn.lock();
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+        {
+            let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT INTO match_cache(key, video_id, title, artist, album, artwork_url, updated_at_ms, duration_seconds)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(key) DO UPDATE SET
+                    video_id = excluded.video_id,
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    album = excluded.album,
+                    artwork_url = excluded.artwork_url,
+                    updated_at_ms = excluded.updated_at_ms,
+                    duration_seconds = excluded.duration_seconds;",
+            ) else {
+                return;
+            };
+            for (raw_title, raw_artist, track) in entries {
+                if track.video_id.is_empty() {
+                    continue;
+                }
+                let key = Self::match_cache_key(raw_title, raw_artist);
+                let _ = stmt.execute(params![
+                    key,
+                    track.video_id,
+                    track.title,
+                    track.artist,
+                    track.album,
+                    track.artwork_url,
+                    now,
+                    (track.duration_ms / 1000) as i64,
+                ]);
+            }
+        }
+        let _ = tx.commit();
+    }
+
     pub fn record_local_play(
         &self,
         title: &str,
@@ -1045,5 +1154,29 @@ mod tests {
         assert!(db.load_exclusions().is_empty());
 
         assert_eq!(crate::SettingsSection::ALL.len(), 12);
+    }
+
+    #[test]
+    fn match_cache_batch_roundtrips_under_ttl() {
+        let db = AppDatabase::in_memory().unwrap();
+        let track = PlayableTrack {
+            video_id: "yt999".into(),
+            album: "Discovery".into(),
+            duration_ms: 320_000,
+            ..PlayableTrack::new("One More Time", "Daft Punk")
+        };
+        db.save_match_cache_batch(&[(
+            "One More Time".into(),
+            "Daft Punk".into(),
+            track.clone(),
+        )]);
+        let hits = db.lookup_match_cache_batch(
+            &[("one more time".into(), "daft punk".into())],
+            60_000,
+        );
+        let key = AppDatabase::match_cache_key("One More Time", "Daft Punk");
+        let cached = hits.get(&key).expect("cached match");
+        assert_eq!(cached.video_id, "yt999");
+        assert_eq!(cached.duration_ms, 320_000);
     }
 }
