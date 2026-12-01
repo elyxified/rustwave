@@ -38,9 +38,10 @@ sudo dnf install -y \
   sqlite-devel alsa-lib-devel \
   wayland-devel libxkbcommon-devel \
   mesa-libEGL-devel vulkan-loader-devel \
+  google-noto-sans-fonts google-noto-sans-devanagari-fonts google-noto-emoji-color-fonts \
   desktop-file-utils appstream
 ```
-*(PipeWire audio works out of the box via Fedora's `pipewire-alsa` integration.)*
+*(PipeWire audio works out of the box via Fedora's `pipewire-alsa` integration. The `google-noto-*` packages ensure non-Latin scripts like Hindi/CJK and emojis render cleanly.)*
 
 #### Arch Linux / CachyOS / EndeavourOS
 ```bash
@@ -49,6 +50,7 @@ sudo pacman -S --needed \
   sqlite alsa-lib \
   wayland libxkbcommon \
   mesa vulkan-icd-loader \
+  noto-fonts noto-fonts-emoji \
   desktop-file-utils appstream
 ```
 
@@ -59,6 +61,7 @@ sudo apt update && sudo apt install -y \
   libsqlite3-dev libasound2-dev \
   libwayland-dev libxkbcommon-dev \
   libegl1 libvulkan1 mesa-vulkan-drivers \
+  fonts-noto-core fonts-noto-color-emoji \
   desktop-file-utils appstream
 ```
 *(If your Ubuntu/Debian repo has an older `rustc`, install current Rust via [rustup.rs](https://rustup.rs/) instead — workspace uses Rust edition `2024`.)*

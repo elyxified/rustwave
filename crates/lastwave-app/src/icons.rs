@@ -199,11 +199,14 @@ pub fn icon_label<'a, M: 'a>(
     text_size: f32,
     color: Color,
 ) -> Element<'a, M> {
-    row![
-        ui_icon(kind, icon_size, color),
-        text(label.into()).size(text_size).color(color),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .into()
+    let s = label.into();
+    let adv = !s.is_ascii();
+    let mut txt = text(s).size(text_size).color(color);
+    if adv {
+        txt = txt.shaping(iced::widget::text::Shaping::Advanced);
+    }
+    row![ui_icon(kind, icon_size, color), txt]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
 }

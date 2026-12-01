@@ -36,6 +36,17 @@ const TRACK_ROW_SPACING: f32 = 6.0;
 const TRACK_ROW_PITCH: f32 = TRACK_ROW_HEIGHT + TRACK_ROW_SPACING;
 const VIRTUAL_THRESHOLD: usize = 24;
 
+#[inline]
+fn uni_text<'a>(s: impl AsRef<str> + iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    let adv = !s.as_ref().is_ascii();
+    let w = text(s);
+    if adv {
+        w.shaping(iced::widget::text::Shaping::Advanced)
+    } else {
+        w
+    }
+}
+
 fn pill_fg(c: UiColors, filled: bool) -> Color {
     if filled {
         if c.is_light {
@@ -749,11 +760,11 @@ impl LastWaveApp {
             row![
                 art,
                 column![
-                    text(&track.title)
+                    uni_text(&track.title)
                         .size(14)
                         .color(title_color)
                         .wrapping(Wrapping::None),
-                    text(if track.album.is_empty() {
+                    uni_text(if track.album.is_empty() {
                         track.artist.clone()
                     } else {
                         format!("{} · {}", track.artist, track.album)
@@ -889,8 +900,8 @@ impl LastWaveApp {
         button(
             column![
                 art,
-                text(&e.name).size(13).color(c.text_primary),
-                text(&e.subtitle).size(11).color(c.text_secondary),
+                uni_text(&e.name).size(13).color(c.text_primary),
+                uni_text(&e.subtitle).size(11).color(c.text_secondary),
             ]
             .spacing(6)
             .width(Length::Fixed(140.0)),
@@ -942,7 +953,7 @@ impl LastWaveApp {
 
         for (s_idx, shelf) in self.home_shelves.iter().enumerate() {
             let mut shelf_col = Column::new().spacing(10);
-            shelf_col = shelf_col.push(text(&shelf.title).size(18).color(c.text_primary));
+            shelf_col = shelf_col.push(uni_text(&shelf.title).size(18).color(c.text_primary));
             if let Some((tracks_q, cards_q)) = self.home_shelf_queues.get(s_idx) {
                 if !tracks_q.is_empty() {
                     for (idx, t) in tracks_q.iter().take(6).enumerate() {
@@ -958,8 +969,8 @@ impl LastWaveApp {
                                 button(
                                     column![
                                         art,
-                                        text(&t.title).size(13).color(c.text_primary),
-                                        text(&t.artist).size(11).color(c.text_secondary),
+                                        uni_text(&t.title).size(13).color(c.text_primary),
+                                        uni_text(&t.artist).size(11).color(c.text_secondary),
                                     ]
                                     .spacing(6)
                                     .width(Length::Fixed(136.0)),
@@ -1105,8 +1116,8 @@ impl LastWaveApp {
             row![
                 self.artwork_widget(c, &album.artwork_url, 120.0),
                 column![
-                    text(&album.title).size(22).color(c.text_primary),
-                    text(&album.artist).size(14).color(c.text_secondary),
+                    uni_text(&album.title).size(22).color(c.text_primary),
+                    uni_text(&album.artist).size(14).color(c.text_secondary),
                     text(format!("{} tracks", album.tracks.len()))
                         .size(12)
                         .color(c.text_tertiary),
@@ -1133,7 +1144,7 @@ impl LastWaveApp {
             row![
                 self.artwork_widget(c, &artist.artwork_url, 108.0),
                 column![
-                    text(&artist.name).size(24).color(c.text_primary),
+                    uni_text(&artist.name).size(24).color(c.text_primary),
                     text("Top Songs").size(14).color(c.text_secondary),
                 ]
                 .spacing(4),
@@ -1167,8 +1178,8 @@ impl LastWaveApp {
             row![
                 self.artwork_widget(c, &pl.artwork_url, 112.0),
                 column![
-                    text(&pl.title).size(22).color(c.text_primary),
-                    text(&pl.author).size(14).color(c.text_secondary),
+                    uni_text(&pl.title).size(22).color(c.text_primary),
+                    uni_text(&pl.author).size(14).color(c.text_secondary),
                     text(format!("{} tracks", pl.tracks.len()))
                         .size(12)
                         .color(c.text_tertiary),
@@ -1209,8 +1220,8 @@ impl LastWaveApp {
         let header = row![
             back_pill_btn(c, Message::BackFromDetail),
             column![
-                text(&pl.title).size(22).color(c.text_primary),
-                text(format!("{} · {} tracks", pl.subtitle, pl.tracks.len()))
+                uni_text(&pl.title).size(22).color(c.text_primary),
+                uni_text(format!("{} · {} tracks", pl.subtitle, pl.tracks.len()))
                     .size(12)
                     .color(c.text_secondary),
             ]
@@ -1255,7 +1266,7 @@ impl LastWaveApp {
         for (i, (artist, cnt)) in self.stats.top_artists.iter().take(10).enumerate() {
             top_artists_col = top_artists_col.push(
                 row![
-                    text(format!("{}. {}", i + 1, artist)).size(13).color(c.text_primary),
+                    uni_text(format!("{}. {}", i + 1, artist)).size(13).color(c.text_primary),
                     horizontal_space(),
                     text(format!("{cnt} plays")).size(12).color(c.text_secondary),
                 ]
@@ -1267,7 +1278,7 @@ impl LastWaveApp {
         for (i, (title, artist, cnt)) in self.stats.top_tracks.iter().take(10).enumerate() {
             top_tracks_col = top_tracks_col.push(
                 row![
-                    text(format!("{}. {} — {}", i + 1, title, artist))
+                    uni_text(format!("{}. {} — {}", i + 1, title, artist))
                         .size(13)
                         .color(c.text_primary),
                     horizontal_space(),
@@ -1321,7 +1332,7 @@ impl LastWaveApp {
             col = col.push(text("Fetching RSS feed...").size(13).color(c.text_secondary));
         }
         for (feed_idx, feed) in self.podcast_feeds.iter().enumerate() {
-            col = col.push(text(&feed.title).size(18).color(c.text_primary));
+            col = col.push(uni_text(&feed.title).size(18).color(c.text_primary));
             if let Some(q) = self.podcast_queues.get(feed_idx) {
                 for (idx, t) in q.iter().enumerate() {
                     col = col.push(self.view_track_row(c, t, q, idx));
@@ -1416,8 +1427,8 @@ impl LastWaveApp {
                     sp_box = sp_box.push(
                         row![
                             column![
-                                text(&sp.name).size(13).color(c.text_primary),
-                                text(subtitle).size(11).color(c.text_secondary),
+                                uni_text(&sp.name).size(13).color(c.text_primary),
+                                uni_text(subtitle).size(11).color(c.text_secondary),
                             ]
                             .spacing(2)
                             .width(Length::Fill),
@@ -1484,8 +1495,8 @@ impl LastWaveApp {
                     button(
                         row![
                             column![
-                                text(&pl.title).size(15).color(c.text_primary),
-                                text(format!("{} · {} tracks", pl.subtitle, pl.tracks.len()))
+                                uni_text(&pl.title).size(15).color(c.text_primary),
+                                uni_text(format!("{} · {} tracks", pl.subtitle, pl.tracks.len()))
                                     .size(12)
                                     .color(c.text_secondary),
                             ]
@@ -1831,8 +1842,8 @@ impl LastWaveApp {
             column![
                 row![
                     column![
-                        text(room_title).size(18).color(c.text_primary),
-                        text(format!("{} · You: {}", mode_label, jam.display_name))
+                        uni_text(room_title).size(18).color(c.text_primary),
+                        uni_text(format!("{} · You: {}", mode_label, jam.display_name))
                             .size(12)
                             .color(c.text_secondary),
                     ]
@@ -1860,8 +1871,8 @@ impl LastWaveApp {
                     56.0,
                 ),
                 column![
-                    text(&tr.title).size(14).color(c.text_primary),
-                    text(&tr.artist).size(12).color(c.text_secondary),
+                    uni_text(&tr.title).size(14).color(c.text_primary),
+                    uni_text(&tr.artist).size(12).color(c.text_secondary),
                     text(if jam.is_playing { "Playing live" } else { "Paused" })
                         .size(11)
                         .color(if jam.is_playing { c.success } else { c.text_tertiary }),
@@ -1896,7 +1907,7 @@ impl LastWaveApp {
         } else {
             for (idx, qt) in jam.queue.iter().take(5).enumerate() {
                 q_col = q_col.push(
-                    text(format!("{}. {} — {}", idx + 1, qt.title, qt.artist))
+                    uni_text(format!("{}. {} — {}", idx + 1, qt.title, qt.artist))
                         .size(12)
                         .color(c.text_secondary),
                 );
@@ -2010,7 +2021,7 @@ impl LastWaveApp {
                 let mut msg_col = Column::new().spacing(3);
                 msg_col = msg_col.push(
                     row![
-                        text(&msg.user_name)
+                        uni_text(&msg.user_name)
                             .size(11)
                             .color(if mine || msg.is_host { c.accent } else { c.text_secondary }),
                         if msg.is_host {
@@ -2043,7 +2054,7 @@ impl LastWaveApp {
                         .style(move |_| box_style(c.surface, c.outline_soft, 5.0)),
                     );
                 }
-                msg_col = msg_col.push(text(&msg.text).size(13).color(c.text_primary));
+                msg_col = msg_col.push(uni_text(&msg.text).size(13).color(c.text_primary));
                 chat_list = chat_list.push(
                     container(msg_col)
                         .padding(9)
@@ -2294,13 +2305,13 @@ impl LastWaveApp {
             ));
 
         let mut meta_left = column![
-            text(&track.title).size(24).color(c.text_primary),
-            text(&track.artist).size(15).color(c.text_secondary),
+            uni_text(&track.title).size(24).color(c.text_primary),
+            uni_text(&track.artist).size(15).color(c.text_secondary),
         ]
         .spacing(4)
         .width(Length::Fill);
         if !track.album.is_empty() {
-            meta_left = meta_left.push(text(&track.album).size(12).color(c.text_tertiary));
+            meta_left = meta_left.push(uni_text(&track.album).size(12).color(c.text_tertiary));
         }
 
         let left = column![
@@ -2619,7 +2630,7 @@ impl LastWaveApp {
                         block = block.push(main_line);
                         if self.prefs.lw_romanize_lyrics && !line.transliteration.is_empty() {
                             block = block.push(
-                                text(line.transliteration.clone())
+                                uni_text(line.transliteration.clone())
                                     .size((font_px * 0.62).max(11.0))
                                     .color(Color {
                                         a: (alpha * 0.85).max(0.2),
@@ -2630,7 +2641,7 @@ impl LastWaveApp {
                         }
                         for bg in &group.background_sublines {
                             block = block.push(
-                                text(bg.text.clone())
+                                uni_text(bg.text.clone())
                                     .size((font_px * 0.68).max(12.0))
                                     .color(Color {
                                         a: (alpha * 0.75).max(0.18),
@@ -2705,7 +2716,7 @@ impl LastWaveApp {
                 let plain = container(
                     column![
                         Space::with_height(36),
-                        text(&lyr.plain_lyrics)
+                        uni_text(&lyr.plain_lyrics)
                             .size(18)
                             .line_height(1.55)
                             .color(c.text_primary)
@@ -2826,7 +2837,7 @@ impl LastWaveApp {
             }
             rich_text::<Message, _, _>(spans).align_x(h_align).into()
         } else {
-            text(line.text.clone())
+            uni_text(line.text.clone())
                 .size(font_px)
                 .color(base_col)
                 .align_x(h_align)
@@ -2957,8 +2968,8 @@ impl LastWaveApp {
                 container(
                     column![
                         self.artwork_widget(c, &track.artwork_url, 220.0),
-                        text(&track.title).size(16).color(c.text_primary),
-                        text(&track.artist).size(13).color(c.text_secondary),
+                        uni_text(&track.title).size(16).color(c.text_primary),
+                        uni_text(&track.artist).size(13).color(c.text_secondary),
                     ]
                     .spacing(8)
                     .align_x(Alignment::Center),
@@ -3163,10 +3174,10 @@ impl LastWaveApp {
                 row![
                     button(
                         column![
-                            text(&t.title)
+                            uni_text(&t.title)
                                 .size(13)
                                 .color(if active { c.success } else { c.text_primary }),
-                            text(&t.artist).size(11).color(c.text_secondary),
+                            uni_text(&t.artist).size(11).color(c.text_secondary),
                         ]
                         .spacing(2),
                     )
@@ -3295,14 +3306,14 @@ impl LastWaveApp {
                         line_block = line_block.push(line_widget);
                         if self.prefs.lw_romanize_lyrics && !line.transliteration.is_empty() {
                             line_block = line_block.push(
-                                text(line.transliteration.clone())
+                                uni_text(line.transliteration.clone())
                                     .size(11)
                                     .color(c.text_tertiary),
                             );
                         }
                         for bg in &group.background_sublines {
                             line_block = line_block.push(
-                                text(bg.text.clone()).size(12).color(c.text_tertiary),
+                                uni_text(bg.text.clone()).size(12).color(c.text_tertiary),
                             );
                         }
 
@@ -3317,7 +3328,7 @@ impl LastWaveApp {
                     col = col.push(Space::with_height(6));
                 }
             } else if !lyr.plain_lyrics.is_empty() {
-                col = col.push(text(&lyr.plain_lyrics).size(14).color(c.text_secondary));
+                col = col.push(uni_text(&lyr.plain_lyrics).size(14).color(c.text_secondary));
             } else {
                 col = col.push(text("No lyrics found for this track.").size(13).color(c.text_tertiary));
             }
@@ -3356,8 +3367,8 @@ impl LastWaveApp {
                     row![
                         self.artwork_widget(c, &track.artwork_url, 48.0),
                         column![
-                            text(&track.title).size(13).color(c.text_primary),
-                            text(&track.artist).size(11).color(c.text_secondary),
+                            uni_text(&track.title).size(13).color(c.text_primary),
+                            uni_text(&track.artist).size(11).color(c.text_secondary),
                         ]
                         .spacing(2),
                     ]
@@ -3693,12 +3704,12 @@ impl LastWaveApp {
 
         let menu_item = |icon: Option<(IconKind, f32, Color)>, label: String, msg: Message| {
             let content: Element<'_, Message> = if let Some((kind, sz, col)) = icon {
-                row![ui_icon(kind, sz, col), text(label).size(13)]
+                row![ui_icon(kind, sz, col), uni_text(label).size(13)]
                     .spacing(8)
                     .align_y(Alignment::Center)
                     .into()
             } else {
-                text(label).size(13).into()
+                uni_text(label).size(13).into()
             };
             button(content)
                 .width(Length::Fill)
