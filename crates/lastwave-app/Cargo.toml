@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 directories.workspace = true
 iced.workspace = true
+image.workspace = true
 lastwave-audio = { path = "../lastwave-audio" }
 lastwave-core = { path = "../lastwave-core" }
 lastwave-innertube = { path = "../lastwave-innertube" }

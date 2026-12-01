@@ -11,7 +11,7 @@ Maintained by [@elyxified](https://github.com/elyxified). Full credit for the or
 ## Features
 
 - **YouTube Music Streaming & Radio**: Editorial Home shelves, categorized search (`Songs`, `Albums`, `Artists`, `Playlists`), album/artist/playlist browsing, Next Up radio, and multi-client InnerTube resolution with automatic fallback and expired-stream cache recovery.
-- **Pure-Rust Audio Engine**: Wait-free real-time `cpal` callback with 4-point Catmull-Rom resampling, playback speed control, 10-band Parametric EQ + presets + headphone AutoEQ profiles, bit-perfect mode evaluation, and device selection.
+- **Pure-Rust Audio Engine**: Wait-free real-time `cpal` callback with 4-point Catmull-Rom resampling, bounded 16 MiB sliding-window PCM streaming (even for Hi-Res local FLACs), playback speed control, 10-band Parametric EQ + presets + headphone AutoEQ profiles, bit-perfect mode evaluation, and device selection.
 - **Synced & Karaoke Lyrics**: Multi-provider lyrics pipeline with selector pill, line-sync, word-by-word and character-by-character sweep, centered auto-scrolling Full-Screen lyrics view with drag-to-browse, plus optional offline lyrics embedding on downloads.
 - **Spotify Playlists & Account Library (`sp_dc`)**:
   - Paste any public Spotify, Apple Music, or YouTube Music playlist URL to match and import tracks automatically.

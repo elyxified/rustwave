@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -7,11 +8,12 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use symphonia::core::probe::Hint;
 
 use lastwave_core::{PlayableTrack, RepeatMode};
 
 use crate::decoder::{
-    DecodedAudio, ProgressiveByteStream, StreamingPcm, decode_audio_file, decode_streaming_source,
+    DecodedAudio, ProgressiveByteStream, StreamingPcm, decode_streaming_source,
     hint_for_content_type, stream_http_chunks,
 };
 use crate::eq::BiquadEqChain;
@@ -302,7 +304,9 @@ impl AudioEngine {
         {
             let mut sh = self.shared.lock();
             sh.is_playing = false;
-            sh.audio = None;
+            if let Some(prev_pcm) = sh.audio.take() {
+                prev_pcm.wake_decoder();
+            }
             sh.cursor_frame = 0;
         }
         self.playing_flag.store(false, Ordering::Relaxed);
@@ -369,14 +373,43 @@ impl AudioEngine {
                 }
             });
         } else {
+            // Stream local files via the bounded 16 MiB PCM window instead of loading
+            // an entire uncompressed Hi-Res FLAC/WAV file into memory at once.
             let p = PathBuf::from(source_url_or_path);
-            std::thread::spawn(move || match decode_audio_file(&p) {
-                Ok(decoded) => {
-                    if engine.generation.load(Ordering::Relaxed) == play_gen {
-                        engine.load_decoded(track, Arc::new(decoded), quality_badge);
+            let cancel_dec = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                let file = match File::open(&p) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        if engine.generation.load(Ordering::Relaxed) == play_gen {
+                            let mut snap = engine.snapshot.lock();
+                            snap.is_loading = false;
+                            snap.is_playing = false;
+                            snap.last_error = Some(err.to_string());
+                            engine.playing_flag.store(false, Ordering::Relaxed);
+                            engine.meta_version.fetch_add(1, Ordering::Release);
+                        }
+                        return;
                     }
+                };
+                let mut hint = Hint::new();
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    hint.with_extension(ext);
                 }
-                Err(err) => {
+                let eng_ready = engine.clone();
+                let track_ready = track.clone();
+                let badge_ready = quality_badge.clone();
+                let res = decode_streaming_source(
+                    Box::new(file),
+                    hint,
+                    cancel_dec,
+                    move |pcm| {
+                        if eng_ready.generation.load(Ordering::Relaxed) == play_gen {
+                            eng_ready.attach_streaming_pcm(track_ready, pcm, badge_ready);
+                        }
+                    },
+                );
+                if let Err(err) = res {
                     if engine.generation.load(Ordering::Relaxed) == play_gen {
                         let mut snap = engine.snapshot.lock();
                         snap.is_loading = false;
@@ -481,12 +514,24 @@ impl AudioEngine {
 
     pub fn seek_ms(&self, pos_ms: u64) {
         let mut sh = self.shared.lock();
-        if let Some(audio) = sh.audio.as_ref() {
-            let d = audio.inner.lock();
+        if let Some(audio) = sh.audio.as_ref().map(Arc::clone) {
+            let mut d = audio.inner.lock();
+            let ch = d.channels.max(1) as usize;
             let target_frame = ((pos_ms as f64 / 1000.0) * d.sample_rate as f64) as usize;
-            let total_frames = d.samples.len() / d.channels.max(1) as usize;
+            let buf_end_frame = d.base_frame + (d.samples.len() / ch);
+            if target_frame >= d.base_frame && target_frame < buf_end_frame {
+                sh.cursor_frame = target_frame;
+                audio.playback_frame_hint.store(target_frame, Ordering::Relaxed);
+            } else {
+                d.samples.clear();
+                d.base_frame = target_frame;
+                d.finished = false;
+                sh.cursor_frame = target_frame;
+                audio.playback_frame_hint.store(target_frame, Ordering::Relaxed);
+                audio.seek_request_ms.store(pos_ms as i64, Ordering::Release);
+                audio.wake_decoder();
+            }
             drop(d);
-            sh.cursor_frame = target_frame.min(total_frames);
             self.track_finished_flag.store(false, Ordering::Relaxed);
             self.position_ms_atomic.store(pos_ms, Ordering::Relaxed);
             self.snapshot.lock().position_ms = pos_ms;
@@ -662,35 +707,48 @@ impl AudioEngine {
                 let dst_rate = sh.sample_rate_out.max(1) as f64;
                 let out_frames = data.len() / dst_ch;
                 let speed = sh.speed.max(0.25) as f64;
-                let cursor = sh.cursor_frame;
+                let mut cursor = sh.cursor_frame;
 
                 // Copy only the required source window and release `pcm.inner` immediately.
-                let (src_rate, src_ch, total_src_frames, win_start, win_frames, finished, dur_ms) = {
+                let (src_rate, src_ch, base_frame, total_src_frames, win_start, win_frames, finished, dur_ms) = {
                     let Some(d) = pcm.inner.try_lock() else {
                         data.fill(0.0);
                         return;
                     };
                     let sr = d.sample_rate.max(1);
                     let ch = d.channels.max(1) as usize;
-                    let total = d.samples.len() / ch;
+                    let base_f = d.base_frame;
+                    let buf_frames = d.samples.len() / ch;
+                    let total = base_f + buf_frames;
+                    if cursor < base_f {
+                        let seek_pending = pcm.seek_request_ms.load(Ordering::Acquire) >= 0;
+                        if seek_pending || buf_frames == 0 {
+                            data.fill(0.0);
+                            return;
+                        }
+                        cursor = base_f;
+                        sh.cursor_frame = cursor;
+                    }
                     let ratio = (sr as f64 * speed) / dst_rate;
-                    let win_start = cursor.saturating_sub(1);
+                    let win_start = cursor.saturating_sub(1).max(base_f);
                     let needed_end = cursor + ((out_frames as f64 * ratio).ceil() as usize) + 3;
                     let win_end = needed_end.min(total);
                     scratch_src.clear();
                     if win_start < win_end {
-                        scratch_src.extend_from_slice(&d.samples[win_start * ch..win_end * ch]);
+                        let elem_start = (win_start - base_f) * ch;
+                        let elem_end = (win_end - base_f) * ch;
+                        copy_deque_range(&d.samples, elem_start, elem_end, &mut scratch_src);
                     }
-                    (sr, ch, total, win_start, win_end.saturating_sub(win_start), d.finished, d.duration_ms)
+                    (sr, ch, base_f, total, win_start, win_end.saturating_sub(win_start), d.finished, d.duration_ms)
                 };
 
                 if dur_ms > 0 {
                     dur_atomic.store(dur_ms, Ordering::Relaxed);
                 }
 
-                if total_src_frames == 0 || cursor >= total_src_frames {
+                if total_src_frames == base_frame || cursor >= total_src_frames {
                     data.fill(0.0);
-                    if finished && total_src_frames > 0 {
+                    if finished && total_src_frames > 0 && pcm.seek_request_ms.load(Ordering::Acquire) < 0 {
                         sh.is_playing = false;
                         playing_flag.store(false, Ordering::Relaxed);
                         track_finished_flag.store(true, Ordering::Release);
@@ -758,6 +816,10 @@ impl AudioEngine {
                 } else {
                     (pos_f.floor() as usize).min(total_src_frames)
                 };
+                pcm.playback_frame_hint.store(sh.cursor_frame, Ordering::Relaxed);
+                if total_src_frames.saturating_sub(sh.cursor_frame) < (src_rate as usize * 8) {
+                    pcm.wake_decoder();
+                }
                 let pos_ms = ((sh.cursor_frame as u64) * 1000) / (src_rate as u64);
                 pos_atomic.store(pos_ms, Ordering::Relaxed);
 
@@ -780,6 +842,23 @@ impl AudioEngine {
         if let Ok(stream) = stream {
             let _ = stream.play();
             *self._stream_holder.lock() = Some(SendStream(stream));
+        }
+    }
+}
+
+#[inline]
+fn copy_deque_range(dq: &VecDeque<f32>, start: usize, end: usize, dst: &mut Vec<f32>) {
+    let (s1, s2) = dq.as_slices();
+    let len1 = s1.len();
+    if start < len1 {
+        let e1 = end.min(len1);
+        dst.extend_from_slice(&s1[start..e1]);
+    }
+    if end > len1 {
+        let s2_start = start.saturating_sub(len1);
+        let s2_end = (end - len1).min(s2.len());
+        if s2_start < s2_end {
+            dst.extend_from_slice(&s2[s2_start..s2_end]);
         }
     }
 }

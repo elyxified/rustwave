@@ -111,6 +111,12 @@ pub(crate) struct TrackContextMenu {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum ArtworkPayload {
+    Rgba(u32, u32, Vec<u8>),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum Message {
     Tick,
     MprisPoll,
@@ -179,7 +185,7 @@ pub(crate) enum Message {
     LyricsLoaded(String, Result<LyricsResult, String>),
     SelectLyricsProvider(LyricsProviderId),
     RetryLyricsAnotherSource,
-    ArtworkLoaded(String, Option<Vec<u8>>),
+    ArtworkLoaded(String, Option<ArtworkPayload>),
 
     ToggleEqEnabled,
     SelectEqPreset(String),
@@ -1521,15 +1527,20 @@ impl LastWaveApp {
                 self.lyrics_for_key.clear();
                 self.ensure_lyrics_for_current()
             }
-            Message::ArtworkLoaded(url, bytes_opt) => {
+            Message::ArtworkLoaded(url, payload_opt) => {
                 self.artwork_inflight.remove(&url);
-                if let Some(bytes) = bytes_opt {
+                if let Some(payload) = payload_opt {
+                    let handle = match payload {
+                        ArtworkPayload::Rgba(w, h, rgba) => {
+                            iced_image::Handle::from_rgba(w, h, rgba)
+                        }
+                        ArtworkPayload::Bytes(bytes) => iced_image::Handle::from_bytes(bytes),
+                    };
                     if !self.artwork_cache.contains_key(&url) {
                         self.artwork_order.push_back(url.clone());
                     }
-                    self.artwork_cache
-                        .insert(url, iced_image::Handle::from_bytes(bytes));
-                    while self.artwork_cache.len() > 160 {
+                    self.artwork_cache.insert(url, handle);
+                    while self.artwork_cache.len() > 40 {
                         if let Some(oldest) = self.artwork_order.pop_front() {
                             self.artwork_cache.remove(&oldest);
                         } else {
@@ -2592,18 +2603,25 @@ impl LastWaveApp {
         }
         self.artwork_inflight.insert(u.clone());
         let key = u.clone();
+        let fetch_url = compact_artwork_url(&u);
         let http = self.artwork_http.clone();
         Some(Task::perform(
             async move {
-                let bytes = match http.get(&u).send().await {
+                let raw_bytes = match http.get(&fetch_url).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         resp.bytes().await.ok().map(|b| b.to_vec())
                     }
                     _ => None,
                 };
-                (key, bytes)
+                let payload = match raw_bytes {
+                    Some(bytes) => tokio::task::spawn_blocking(move || downscale_artwork(bytes))
+                        .await
+                        .ok(),
+                    None => None,
+                };
+                (key, payload)
             },
-            |(k, b)| Message::ArtworkLoaded(k, b),
+            |(k, p)| Message::ArtworkLoaded(k, p),
         ))
     }
 
@@ -3163,4 +3181,48 @@ pub(crate) fn format_ms(ms: u64) -> String {
     let m = total_sec / 60;
     let s = total_sec % 60;
     format!("{m:02}:{s:02}")
+}
+
+fn compact_artwork_url(url: &str) -> String {
+    if (url.contains("googleusercontent.com") || url.contains("ggpht.com"))
+        && let Some(eq_idx) = url.rfind('=')
+    {
+        let suffix = &url[eq_idx + 1..];
+        if (suffix.starts_with('w') || suffix.starts_with('s'))
+            && suffix.chars().any(|c| c.is_ascii_digit())
+        {
+            return format!("{}=w400-h400-l90-rj", &url[..eq_idx]);
+        }
+    }
+    url.to_string()
+}
+
+fn downscale_artwork(bytes: Vec<u8>) -> ArtworkPayload {
+    if let Ok(img) = image::load_from_memory(&bytes) {
+        let (w, h) = (img.width(), img.height());
+        let resized = if w > 320 || h > 320 {
+            img.thumbnail(320, 320)
+        } else {
+            img
+        };
+        let rgba = resized.to_rgba8();
+        return ArtworkPayload::Rgba(rgba.width(), rgba.height(), rgba.into_raw());
+    }
+    ArtworkPayload::Bytes(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compacts_googleusercontent_artwork_urls() {
+        let big = "https://lh3.googleusercontent.com/abc=w1200-h1200-l90-rj";
+        assert_eq!(
+            compact_artwork_url(big),
+            "https://lh3.googleusercontent.com/abc=w400-h400-l90-rj"
+        );
+        let other = "https://i.scdn.co/image/ab67616d0000b2731234";
+        assert_eq!(compact_artwork_url(other), other);
+    }
 }

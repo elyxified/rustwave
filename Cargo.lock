@@ -2324,6 +2324,7 @@ dependencies = [
  "anyhow",
  "directories",
  "iced",
+ "image",
  "lastwave-audio",
  "lastwave-core",
  "lastwave-innertube",

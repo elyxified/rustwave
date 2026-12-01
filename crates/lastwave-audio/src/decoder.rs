@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -19,10 +19,13 @@ use anyhow::{Context, Result};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
+
+const MAX_PCM_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DecodedAudio {
@@ -33,14 +36,19 @@ pub struct DecodedAudio {
     pub duration_ms: u64,
 }
 
-/// Shared growable PCM buffer written incrementally by the decode thread and
-/// read in real time by the CPAL audio callback.
+/// Bounded sliding-window PCM buffer written incrementally by the decode thread and
+/// read wait-free by the CPAL audio callback (capped at ~16 MiB regardless of track length).
 pub struct StreamingPcm {
     pub inner: parking_lot::Mutex<StreamingPcmData>,
+    pub playback_frame_hint: AtomicUsize,
+    pub seek_request_ms: AtomicI64,
+    wake: (Mutex<()>, Condvar),
 }
 
 pub struct StreamingPcmData {
-    pub samples: Vec<f32>,
+    pub samples: VecDeque<f32>,
+    /// Absolute frame index of `samples[0]`.
+    pub base_frame: usize,
     pub sample_rate: u32,
     pub channels: u16,
     pub bit_depth: u16,
@@ -52,27 +60,41 @@ impl StreamingPcm {
     pub fn from_decoded(d: DecodedAudio) -> Arc<Self> {
         Arc::new(Self {
             inner: parking_lot::Mutex::new(StreamingPcmData {
-                samples: d.samples,
+                samples: d.samples.into(),
+                base_frame: 0,
                 sample_rate: d.sample_rate,
                 channels: d.channels,
                 bit_depth: d.bit_depth,
                 duration_ms: d.duration_ms,
                 finished: true,
             }),
+            playback_frame_hint: AtomicUsize::new(0),
+            seek_request_ms: AtomicI64::new(-1),
+            wake: (Mutex::new(()), Condvar::new()),
         })
     }
 
     pub fn new_empty(sample_rate: u32, channels: u16, bit_depth: u16, duration_ms: u64) -> Arc<Self> {
+        let initial_cap =
+            (sample_rate.min(48_000) as usize).max(8_000) * (channels.max(1) as usize) * 8;
         Arc::new(Self {
             inner: parking_lot::Mutex::new(StreamingPcmData {
-                samples: Vec::with_capacity(sample_rate as usize * channels as usize * 15),
+                samples: VecDeque::with_capacity(initial_cap),
+                base_frame: 0,
                 sample_rate,
                 channels,
                 bit_depth,
                 duration_ms,
                 finished: false,
             }),
+            playback_frame_hint: AtomicUsize::new(0),
+            seek_request_ms: AtomicI64::new(-1),
+            wake: (Mutex::new(()), Condvar::new()),
         })
+    }
+
+    pub fn wake_decoder(&self) {
+        self.wake.1.notify_all();
     }
 }
 
@@ -135,6 +157,7 @@ impl ProgressiveByteWriter {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap();
         st.eof = true;
+        st.buf.shrink_to_fit();
         cv.notify_all();
     }
 
@@ -296,14 +319,24 @@ where
         .map(|frames| (frames * 1000) / (sample_rate.max(1) as u64))
         .unwrap_or(0);
 
+    let ch_usize = channels.max(1) as usize;
+    let time_base = codec_params.time_base;
+    let bytes_per_frame = ch_usize * std::mem::size_of::<f32>();
+    let max_window_frames = (MAX_PCM_BYTES / bytes_per_frame).max(sample_rate.max(1) as usize * 8);
+    let keep_behind_frames = (max_window_frames / 4).min(sample_rate.max(1) as usize * 8);
+    let max_ahead_frames = max_window_frames
+        .saturating_sub(keep_behind_frames)
+        .max(sample_rate.max(1) as usize * 4);
+    let min_trim_frames = (sample_rate.max(1) as usize / 2).max(4096);
+
     let mut decoder =
         symphonia::default::get_codecs().make(&codec_params, &DecoderOptions::default())?;
 
     let pcm = StreamingPcm::new_empty(sample_rate, channels, bit_depth, duration_ms);
     let mut ready_cb = Some(on_ready);
     // Prebuffer ~1.0s of decoded PCM before starting CPAL output to prevent startup glitches.
-    let min_prebuffer_samples = (sample_rate as usize).max(8_000) * channels.max(1) as usize;
-    let flush_threshold_samples = (sample_rate as usize / 12).max(4096) * channels.max(1) as usize;
+    let min_prebuffer_samples = (sample_rate as usize).max(8_000) * ch_usize;
+    let flush_threshold_samples = (sample_rate as usize / 12).max(4096) * ch_usize;
     let mut pending_samples: Vec<f32> = Vec::with_capacity(flush_threshold_samples * 2);
     let mut total_decoded_samples: usize = 0;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
@@ -312,12 +345,102 @@ where
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+
+        // Handle out-of-window seek requests directly in the compressed container stream.
+        let seek_req = pcm.seek_request_ms.swap(-1, Ordering::AcqRel);
+        if seek_req >= 0 {
+            let target_time = Time::from(Duration::from_millis(seek_req as u64));
+            let seek_res = format
+                .seek(
+                    SeekMode::Accurate,
+                    SeekTo::Time {
+                        time: target_time,
+                        track_id: Some(track_id),
+                    },
+                )
+                .or_else(|_| {
+                    format.seek(
+                        SeekMode::Coarse,
+                        SeekTo::Time {
+                            time: target_time,
+                            track_id: Some(track_id),
+                        },
+                    )
+                });
+            if let Ok(seeked) = seek_res {
+                decoder.reset();
+                pending_samples.clear();
+                let actual_frame = if let Some(tb) = time_base {
+                    let t = tb.calc_time(seeked.actual_ts);
+                    ((t.seconds as f64 + t.frac) * sample_rate as f64).round() as usize
+                } else {
+                    ((seek_req as f64 / 1000.0) * sample_rate as f64).round() as usize
+                };
+                let mut data = pcm.inner.lock();
+                data.samples.clear();
+                data.base_frame = actual_frame;
+                data.finished = false;
+            }
+        }
+
+        // Enforce 16 MiB bounded sliding window & trim consumed samples behind playhead.
+        let should_wait = {
+            let cursor = pcm.playback_frame_hint.load(Ordering::Relaxed);
+            let mut data = pcm.inner.lock();
+            let buf_frames = data.samples.len() / ch_usize;
+            if cursor > data.base_frame + keep_behind_frames {
+                let drop_frames = (cursor - keep_behind_frames - data.base_frame).min(buf_frames);
+                if drop_frames >= min_trim_frames {
+                    data.samples.drain(..drop_frames * ch_usize);
+                    data.base_frame += drop_frames;
+                    if data.samples.capacity() > max_window_frames * ch_usize * 2 {
+                        data.samples.shrink_to(max_window_frames * ch_usize);
+                    }
+                }
+            }
+            let end_frame = data.base_frame + (data.samples.len() / ch_usize);
+            end_frame.saturating_sub(cursor) >= max_ahead_frames
+        };
+        if should_wait {
+            let g = pcm.wake.0.lock().unwrap();
+            let _ = pcm.wake.1.wait_timeout(g, Duration::from_millis(30));
+            continue;
+        }
+
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                break;
+                let total_end_frame = {
+                    let mut data = pcm.inner.lock();
+                    if !pending_samples.is_empty() {
+                        data.samples.extend(pending_samples.drain(..));
+                    }
+                    data.finished = true;
+                    let end_f = data.base_frame + (data.samples.len() / ch_usize);
+                    if data.duration_ms == 0 && sample_rate > 0 {
+                        data.duration_ms = (end_f as u64 * 1000) / (sample_rate as u64);
+                    }
+                    end_f
+                };
+                if total_decoded_samples == 0 && total_end_frame == 0 && !cancel.load(Ordering::Relaxed)
+                {
+                    anyhow::bail!("Stream produced zero audio frames");
+                }
+                if let Some(cb) = ready_cb.take() {
+                    cb(Arc::clone(&pcm));
+                }
+                // Wait cleanly at EOF so user can still scrub backward without keeping huge PCM in RAM.
+                while !cancel.load(Ordering::Relaxed) && pcm.seek_request_ms.load(Ordering::Acquire) < 0
+                {
+                    let g = pcm.wake.0.lock().unwrap();
+                    let _ = pcm.wake.1.wait_timeout(g, Duration::from_millis(120));
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                continue;
             }
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
@@ -347,17 +470,9 @@ where
                     if should_flush {
                         let len = {
                             let mut data = pcm.inner.lock();
-                            if data.samples.capacity().saturating_sub(data.samples.len())
-                                < pending_samples.len()
-                            {
-                                let grow = (sample_rate as usize * channels.max(1) as usize * 30)
-                                    .max(pending_samples.len());
-                                data.samples.reserve(grow);
-                            }
-                            data.samples.extend_from_slice(&pending_samples);
+                            data.samples.extend(pending_samples.drain(..));
                             data.samples.len()
                         };
-                        pending_samples.clear();
                         if len >= min_prebuffer_samples {
                             if let Some(cb) = ready_cb.take() {
                                 cb(Arc::clone(&pcm));
@@ -374,17 +489,16 @@ where
     let final_len = {
         let mut data = pcm.inner.lock();
         if !pending_samples.is_empty() {
-            data.samples.extend_from_slice(&pending_samples);
-            pending_samples.clear();
+            data.samples.extend(pending_samples.drain(..));
         }
         data.finished = true;
-        if data.duration_ms == 0 && sample_rate > 0 && channels > 0 {
-            let frames = data.samples.len() as u64 / (channels as u64);
-            data.duration_ms = (frames * 1000) / (sample_rate as u64);
+        let total_frames = data.base_frame + (data.samples.len() / ch_usize);
+        if data.duration_ms == 0 && sample_rate > 0 {
+            data.duration_ms = (total_frames as u64 * 1000) / (sample_rate as u64);
         }
-        data.samples.len()
+        total_frames
     };
-    if final_len == 0 && !cancel.load(Ordering::Relaxed) {
+    if final_len == 0 && total_decoded_samples == 0 && !cancel.load(Ordering::Relaxed) {
         anyhow::bail!("Stream produced zero audio frames");
     }
     if let Some(cb) = ready_cb.take() {
@@ -593,6 +707,23 @@ fn decode_mss_full(mss: MediaSourceStream, hint: Hint) -> Result<DecodedAudio> {
         bit_depth,
         duration_ms: final_duration_ms,
     })
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_pcm_defaults_bounded_and_wakes_cleanly() {
+        let pcm = StreamingPcm::new_empty(48_000, 2, 16, 240_000);
+        let d = pcm.inner.lock();
+        assert_eq!(d.base_frame, 0);
+        assert!(d.samples.capacity() < 48_000 * 2 * 10);
+        drop(d);
+        pcm.seek_request_ms.store(12_000, Ordering::Release);
+        pcm.wake_decoder();
+        assert_eq!(pcm.seek_request_ms.load(Ordering::Acquire), 12_000);
+    }
 }
 
 #[cfg(test)]
