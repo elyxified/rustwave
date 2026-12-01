@@ -457,47 +457,60 @@ pub async fn import_playlist_page(
 
     let mut new_cache_rows: Vec<(String, String, PlayableTrack)> = Vec::new();
 
-    // Bounded fan-out (4 rows concurrently) matching cache-missed rows against YouTube Music.
-    for chunk in uncached.chunks(4) {
-        let mut set = tokio::task::JoinSet::new();
-        for (slot_idx, row) in chunk {
-            let yt = innertube.clone();
-            let slot_idx = *slot_idx;
-            let row = row.clone();
-            set.spawn(async move {
-                let query = if row.artist.is_empty() {
-                    row.title.clone()
-                } else {
-                    format!("{} {}", row.artist, row.title)
-                };
-                let songs = yt.search_songs(&query).await.ok()?;
-                let best = songs.into_iter().max_by_key(|cand| {
-                    score_track_candidate(&row.title, &row.artist, row.duration_secs, cand)
-                })?;
-                let mut track = best;
-                let cache_title = row.title.clone();
-                let cache_artist = row.artist.clone();
-                if !row.title.is_empty() {
-                    track.title = row.title;
-                }
-                if !row.artist.is_empty() {
-                    track.artist = row.artist;
-                }
-                if track.album.is_empty() && !row.album.is_empty() {
-                    track.album = row.album;
-                }
-                if track.artwork_url.is_empty() && !row.artwork_url.is_empty() {
-                    track.artwork_url = row.artwork_url;
-                }
-                Some((slot_idx, cache_title, cache_artist, track))
-            });
-        }
+    // Continuous sliding-window concurrency (4 active tasks max; slow tracks never stall siblings).
+    const MAX_IN_FLIGHT: usize = 4;
+    let mut set = tokio::task::JoinSet::new();
+    let mut iter = uncached.into_iter();
 
-        while let Some(res) = set.join_next().await {
-            if let Ok(Some((slot_idx, raw_t, raw_a, track))) = res {
-                new_cache_rows.push((raw_t, raw_a, track.clone()));
-                slots[slot_idx] = Some(track);
+    let spawn_match = |set: &mut tokio::task::JoinSet<_>, slot_idx: usize, row: PlaylistLinkRow| {
+        let yt = innertube.clone();
+        set.spawn(async move {
+            let query = if row.artist.is_empty() {
+                row.title.clone()
+            } else {
+                format!("{} {}", row.artist, row.title)
+            };
+            let songs = yt.search_songs(&query).await.ok()?;
+            let expected_ms = row.duration_secs.saturating_mul(1000);
+            let (score, best) = songs
+                .into_iter()
+                .map(|cand| (score_track_candidate(&row.title, &row.artist, expected_ms, &cand), cand))
+                .max_by_key(|(s, _)| *s)?;
+            if score < 15 {
+                return None;
             }
+            let mut track = best;
+            let cache_title = row.title.clone();
+            let cache_artist = row.artist.clone();
+            if !row.title.is_empty() {
+                track.title = row.title;
+            }
+            if !row.artist.is_empty() {
+                track.artist = row.artist;
+            }
+            if track.album.is_empty() && !row.album.is_empty() {
+                track.album = row.album;
+            }
+            if track.artwork_url.is_empty() && !row.artwork_url.is_empty() {
+                track.artwork_url = row.artwork_url;
+            }
+            Some((slot_idx, cache_title, cache_artist, track))
+        });
+    };
+
+    for _ in 0..MAX_IN_FLIGHT {
+        if let Some((slot_idx, row)) = iter.next() {
+            spawn_match(&mut set, slot_idx, row);
+        }
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let Some((slot_idx, row)) = iter.next() {
+            spawn_match(&mut set, slot_idx, row);
+        }
+        if let Ok(Some((slot_idx, raw_t, raw_a, track))) = res {
+            new_cache_rows.push((raw_t, raw_a, track.clone()));
+            slots[slot_idx] = Some(track);
         }
     }
 

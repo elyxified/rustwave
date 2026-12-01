@@ -149,7 +149,7 @@ impl AppDatabase {
              PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA cache_size=-2000;
-             PRAGMA temp_store=FILE;",
+             PRAGMA temp_store=MEMORY;",
         )?;
 
         let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -666,12 +666,14 @@ impl AppDatabase {
              VALUES(?1, ?2, ?3, ?4, ?5);",
             params![t, a, al, dur, now],
         );
-        let _ = conn.execute(
-            "DELETE FROM local_plays WHERE id NOT IN (
-                SELECT id FROM local_plays ORDER BY id DESC LIMIT 10000
-            );",
-            [],
-        );
+        if conn.last_insert_rowid() % 64 == 0 {
+            let _ = conn.execute(
+                "DELETE FROM local_plays WHERE id NOT IN (
+                    SELECT id FROM local_plays ORDER BY id DESC LIMIT 10000
+                );",
+                [],
+            );
+        }
     }
 
     pub fn load_recent_plays(&self, limit: usize) -> Vec<LocalPlayEntry> {
@@ -883,22 +885,27 @@ impl AppDatabase {
 
     pub fn cache_get(&self, key: &str) -> Option<(String, i64)> {
         let conn = self.conn.lock();
-        let row: Option<(String, i64)> = conn
+        let row: Option<(String, i64, i64)> = conn
             .query_row(
-                "SELECT v, saved_at FROM snapshot_cache WHERE k = ?1;",
+                "SELECT v, saved_at, hit_at FROM snapshot_cache WHERE k = ?1;",
                 [key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .ok()
             .flatten();
-        if row.is_some() {
-            let _ = conn.execute(
-                "UPDATE snapshot_cache SET hit_at = ?1 WHERE k = ?2;",
-                params![Self::now_ms(), key],
-            );
+        if let Some((v, saved_at, hit_at)) = row {
+            let now = Self::now_ms();
+            if now.saturating_sub(hit_at) > 3_600_000 {
+                let _ = conn.execute(
+                    "UPDATE snapshot_cache SET hit_at = ?1 WHERE k = ?2;",
+                    params![now, key],
+                );
+            }
+            Some((v, saved_at))
+        } else {
+            None
         }
-        row
     }
 
     pub fn cache_put(&self, key: &str, group: &str, value: &str) {

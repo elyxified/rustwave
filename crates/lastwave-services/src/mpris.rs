@@ -121,8 +121,7 @@ impl MprisPlayer {
         #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
         offset_us: i64,
     ) {
-        let snap = self.audio.snapshot();
-        let cur_us = (snap.position_ms as i64) * 1000;
+        let cur_us = (self.audio.position_ms() as i64) * 1000;
         let next_ms = ((cur_us + offset_us).max(0) / 1000) as u64;
         self.audio.seek_ms(next_ms);
         let _ = Self::seeked(&ctxt, (next_ms as i64) * 1000).await;
@@ -144,16 +143,19 @@ impl MprisPlayer {
 
     #[zbus(property)]
     fn playback_status(&self) -> String {
-        playback_status_str(&self.audio.snapshot()).to_string()
+        if !self.audio.has_current_track() {
+            "Stopped"
+        } else if self.audio.is_playing() {
+            "Playing"
+        } else {
+            "Paused"
+        }
+        .to_string()
     }
 
     #[zbus(property)]
     fn loop_status(&self) -> String {
-        self.audio
-            .snapshot()
-            .repeat_mode
-            .mpris_loop_status()
-            .to_string()
+        self.audio.repeat_mode().mpris_loop_status().to_string()
     }
 
     #[zbus(property)]
@@ -168,7 +170,7 @@ impl MprisPlayer {
 
     #[zbus(property)]
     fn shuffle(&self) -> bool {
-        self.audio.snapshot().shuffle_enabled
+        self.audio.shuffle_enabled()
     }
 
     #[zbus(property)]
@@ -178,7 +180,7 @@ impl MprisPlayer {
 
     #[zbus(property)]
     fn volume(&self) -> f64 {
-        self.audio.snapshot().volume as f64
+        self.audio.volume() as f64
     }
 
     #[zbus(property)]
@@ -188,7 +190,7 @@ impl MprisPlayer {
 
     #[zbus(property)]
     fn rate(&self) -> f64 {
-        self.audio.snapshot().speed as f64
+        self.audio.speed() as f64
     }
 
     #[zbus(property)]
@@ -208,14 +210,13 @@ impl MprisPlayer {
 
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
-        (self.audio.snapshot().position_ms as i64) * 1000
+        (self.audio.position_ms() as i64) * 1000
     }
 
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, Value<'static>> {
-        let snap = self.audio.snapshot();
         let mut map = HashMap::new();
-        if let Some(t) = snap.current {
+        if let Some(t) = self.audio.current_track() {
             let key = t.media_id();
             let obj_path = self.current_track_object_path(&key);
             if let Ok(op) = zbus::zvariant::ObjectPath::try_from(obj_path) {
@@ -231,10 +232,11 @@ impl MprisPlayer {
             if !t.artwork_url.is_empty() {
                 map.insert("mpris:artUrl".into(), Value::from(t.artwork_url));
             }
-            if snap.duration_ms > 0 {
+            let dur = self.audio.duration_ms().max(t.duration_ms);
+            if dur > 0 {
                 map.insert(
                     "mpris:length".into(),
-                    Value::from((snap.duration_ms as i64) * 1000),
+                    Value::from((dur as i64) * 1000),
                 );
             }
         } else {
@@ -260,17 +262,17 @@ impl MprisPlayer {
 
     #[zbus(property)]
     fn can_play(&self) -> bool {
-        self.audio.snapshot().current.is_some()
+        self.audio.has_current_track()
     }
 
     #[zbus(property)]
     fn can_pause(&self) -> bool {
-        self.audio.snapshot().current.is_some()
+        self.audio.has_current_track()
     }
 
     #[zbus(property)]
     fn can_seek(&self) -> bool {
-        self.audio.snapshot().duration_ms > 0
+        self.audio.duration_ms() > 0
     }
 
     #[zbus(property)]
@@ -365,6 +367,8 @@ pub fn spawn_mpris_service(audio: AudioEngine) -> mpsc::UnboundedReceiver<MprisC
 
         let mut snap = audio.snapshot();
         let mut seen_ver = audio.meta_version();
+        let mut obs_ver = seen_ver;
+        let mut obs_status = playback_status_str(&snap);
         let mut prev = MprisObserved::from_snapshot(&snap);
         let mut prev_pos_ms = snap.position_ms;
         let mut prev_tick = Instant::now();
@@ -376,7 +380,26 @@ pub fn spawn_mpris_service(audio: AudioEngine) -> mpsc::UnboundedReceiver<MprisC
             let elapsed_ms = now.duration_since(prev_tick).as_millis() as i64;
             prev_tick = now;
 
-            let _ = audio.poll_snapshot(&mut snap, &mut seen_ver);
+            if !audio.poll_snapshot(&mut snap, &mut seen_ver) {
+                continue;
+            }
+            let cur_status = playback_status_str(&snap);
+            if seen_ver == obs_ver && cur_status == obs_status {
+                let same_track = !prev.track_key.is_empty();
+                let expected_pos = if prev.status == "Playing" {
+                    prev_pos_ms as i64 + (elapsed_ms as f64 * snap.speed as f64) as i64
+                } else {
+                    prev_pos_ms as i64
+                };
+                if same_track && (snap.position_ms as i64 - expected_pos).abs() > 2200 {
+                    let ctxt = iface_ref.signal_emitter();
+                    let _ = MprisPlayer::seeked(ctxt, (snap.position_ms as i64) * 1000).await;
+                }
+                prev_pos_ms = snap.position_ms;
+                continue;
+            }
+            obs_ver = seen_ver;
+            obs_status = cur_status;
             let cur = MprisObserved::from_snapshot(&snap);
 
             let meta_changed = cur.track_key != prev.track_key

@@ -244,8 +244,15 @@ impl InnerTubeClient {
         if let Some(hit) = self.stream_cache.lock().get(&cache_key) {
             return Ok(hit);
         }
+        let quality_scope = format!("anonymous:{}", quality.code());
         if let Some(db) = db {
             for entry in db.load_stream_entries(video_id) {
+                // Prevent DataSaver/High/Lossless cache entries from cross-contaminating across tiers.
+                if entry.auth_scope != quality_scope
+                    && !(entry.auth_scope == "anonymous" && quality != AudioQualityTier::DataSaver)
+                {
+                    continue;
+                }
                 let headers: HashMap<String, String> =
                     serde_json::from_str(&entry.headers_json).unwrap_or_default();
                 let candidate = ResolvedStream {
@@ -321,7 +328,7 @@ impl InnerTubeClient {
                         codec: stream.audio_codec.clone(),
                         expires_at_ms: stream.expires_at_ms.unwrap_or(0),
                         cached_at_ms: now_ms,
-                        auth_scope: "anonymous".into(),
+                        auth_scope: quality_scope.clone(),
                         watchtime_url: stream.watchtime_url.clone(),
                     });
                 }

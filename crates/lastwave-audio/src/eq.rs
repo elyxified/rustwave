@@ -295,20 +295,19 @@ impl BiquadEqChain {
             }
         }
 
-        let mut filters_per_channel = Vec::with_capacity(ch);
-        for _ in 0..ch {
-            let mut ch_filters = Vec::with_capacity(bands.len());
-            for &(hz, q, gain_db) in &bands {
-                if let Ok(coeffs) = Coefficients::<f32>::from_params(
-                    Type::PeakingEQ(gain_db),
-                    sr.hz(),
-                    hz.hz(),
-                    q.max(Q_BUTTERWORTH_F32 * 0.5),
-                ) {
+        let mut filters_per_channel: Vec<Vec<DirectForm2Transposed<f32>>> =
+            (0..ch).map(|_| Vec::with_capacity(bands.len())).collect();
+        for &(hz, q, gain_db) in &bands {
+            if let Ok(coeffs) = Coefficients::<f32>::from_params(
+                Type::PeakingEQ(gain_db),
+                sr.hz(),
+                hz.hz(),
+                q.max(Q_BUTTERWORTH_F32 * 0.5),
+            ) {
+                for ch_filters in &mut filters_per_channel {
                     ch_filters.push(DirectForm2Transposed::<f32>::new(coeffs));
                 }
             }
-            filters_per_channel.push(ch_filters);
         }
 
         let preamp_linear = 10.0_f32.powf(preamp_db / 20.0);
@@ -336,18 +335,49 @@ impl BiquadEqChain {
             return;
         }
         let ch = self.channels;
-        for (i, sample) in samples.iter_mut().enumerate() {
-            let c = i % ch;
-            let mut x = *sample * self.preamp_linear;
-            for filter in &mut self.filters_per_channel[c] {
-                x = filter.run(x);
+        let preamp = self.preamp_linear;
+        if ch == 2 {
+            let (left_slice, right_slice) = self.filters_per_channel.split_at_mut(1);
+            let filters_l = &mut left_slice[0];
+            let filters_r = &mut right_slice[0];
+            for frame in samples.chunks_exact_mut(2) {
+                let mut xl = frame[0] * preamp;
+                for filter in filters_l.iter_mut() {
+                    xl = filter.run(xl);
+                }
+                frame[0] = soft_clip(xl);
+
+                let mut xr = frame[1] * preamp;
+                for filter in filters_r.iter_mut() {
+                    xr = filter.run(xr);
+                }
+                frame[1] = soft_clip(xr);
             }
-            // Gentle soft-clipping guard against inter-sample overs.
-            if x > 0.98 || x < -0.98 {
-                x = x.tanh();
-            }
-            *sample = x;
+            return;
         }
+        for frame in samples.chunks_mut(ch) {
+            for (c, sample) in frame.iter_mut().enumerate() {
+                let mut x = *sample * preamp;
+                for filter in &mut self.filters_per_channel[c] {
+                    x = filter.run(x);
+                }
+                *sample = soft_clip(x);
+            }
+        }
+    }
+}
+
+/// C1-continuous soft-knee limiter above ±0.92 so inter-sample peaks never hit a hard step.
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    const THRESHOLD: f32 = 0.92;
+    const HEADROOM: f32 = 1.0 - THRESHOLD;
+    let abs = x.abs();
+    if abs <= THRESHOLD {
+        x
+    } else {
+        let excess = (abs - THRESHOLD) / HEADROOM;
+        x.signum() * (THRESHOLD + HEADROOM * excess.tanh())
     }
 }
 
@@ -368,5 +398,15 @@ mod tests {
         let mut buf = vec![0.25_f32; 512];
         chain.process_interleaved(&mut buf);
         assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn soft_clip_is_continuous_and_bounded() {
+        assert_eq!(soft_clip(0.92), 0.92);
+        let just_above = soft_clip(0.9201);
+        assert!((just_above - 0.9201).abs() < 1e-4, "step discontinuity: {just_above}");
+        assert!(soft_clip(1.0) > 0.98 && soft_clip(1.0) < 1.0);
+        assert!(soft_clip(3.5) <= 1.0 && soft_clip(3.5) > 0.99);
+        assert!(soft_clip(-3.5) >= -1.0 && soft_clip(-3.5) < -0.99);
     }
 }

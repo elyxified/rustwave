@@ -241,8 +241,7 @@ pub fn split_syllable_chars(text: &str, progress: f32) -> (&str, &str, &str, f32
     if p >= 1.0 {
         return (text, "", "", 1.0);
     }
-    let indices: Vec<(usize, char)> = text.char_indices().collect();
-    let count = indices.len();
+    let count = text.chars().count();
     if count == 0 {
         return ("", "", text, 0.0);
     }
@@ -252,12 +251,10 @@ pub fn split_syllable_chars(text: &str, progress: f32) -> (&str, &str, &str, f32
     if lit >= count {
         return (text, "", "", 1.0);
     }
-    let active_start = indices[lit].0;
-    let active_end = if lit + 1 < count {
-        indices[lit + 1].0
-    } else {
-        text.len()
+    let Some((active_start, active_ch)) = text.char_indices().nth(lit) else {
+        return (text, "", "", 1.0);
     };
+    let active_end = active_start + active_ch.len_utf8();
     (
         &text[..active_start],
         &text[active_start..active_end],
@@ -1114,9 +1111,17 @@ impl LyricsRepository {
 
         if !force_refresh && excludes.is_empty() {
             if let Some(db) = &self.db {
-                if let Some((cached_json, _)) = db.cache_get(&cache_key) {
+                if let Some((cached_json, saved_at_ms)) = db.cache_get(&cache_key) {
                     if let Ok(parsed) = serde_json::from_str::<LyricsResult>(&cached_json) {
-                        if !parsed.is_empty() && (!word_by_word || parsed.is_word_synced) {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let fresh_fallback =
+                            saved_at_ms > 0 && now_ms.saturating_sub(saved_at_ms) < 24 * 3600 * 1000;
+                        if !parsed.is_empty()
+                            && (!word_by_word || parsed.is_word_synced || fresh_fallback)
+                        {
                             return Ok(parsed.for_display_mode(word_by_word));
                         }
                     }
@@ -1977,6 +1982,14 @@ impl LyricsRepository {
     }
 
     async fn fetch_megalobiz(&self, title: &str, artist: &str) -> Option<LyricsResult> {
+        static LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)href=["'](/lrc/maker/download/[^"']+)["']"#).unwrap()
+        });
+        static BODY_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?is)id=["']lrc_[^"']*_details["'][^>]*>(.*?)</span>"#).unwrap()
+        });
+        static BR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>").unwrap());
+
         let html = self
             .http
             .get("https://www.megalobiz.com/searchall")
@@ -1987,8 +2000,7 @@ impl LyricsRepository {
             .text()
             .await
             .ok()?;
-        let link_re = Regex::new(r#"(?i)href=["'](/lrc/maker/download/[^"']+)["']"#).ok()?;
-        let path = link_re.captures(&html)?[1].replace("&amp;", "&");
+        let path = LINK_RE.captures(&html)?[1].replace("&amp;", "&");
         let page = self
             .http
             .get(format!("https://www.megalobiz.com{path}"))
@@ -1998,11 +2010,8 @@ impl LyricsRepository {
             .text()
             .await
             .ok()?;
-        let body_re =
-            Regex::new(r#"(?is)id=["']lrc_[^"']*_details["'][^>]*>(.*?)</span>"#).ok()?;
-        let raw = &body_re.captures(&page)?[1];
-        let br_re = Regex::new(r"(?i)<br\s*/?>").ok()?;
-        let clean = unescape_xml(&XML_TAG_RE.replace_all(&br_re.replace_all(raw, "\n"), ""));
+        let raw = &BODY_RE.captures(&page)?[1];
+        let clean = unescape_xml(&XML_TAG_RE.replace_all(&BR_RE.replace_all(raw, "\n"), ""));
         let lines = parse_lrc(&clean);
         if lines.is_empty() {
             return None;
@@ -2018,6 +2027,12 @@ impl LyricsRepository {
     }
 
     async fn fetch_genius(&self, title: &str, artist: &str) -> Option<LyricsResult> {
+        static CONT_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?is)<div[^>]*data-lyrics-container=["']true["'][^>]*>(.*?)</div>"#)
+                .unwrap()
+        });
+        static BR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>").unwrap());
+
         let q = if artist.is_empty() {
             title.to_string()
         } else {
@@ -2043,13 +2058,9 @@ impl LyricsRepository {
             .pointer("/result/url")
             .and_then(Value::as_str)?;
         let html = self.http.get(song_url).send().await.ok()?.text().await.ok()?;
-        let cont_re =
-            Regex::new(r#"(?is)<div[^>]*data-lyrics-container=["']true["'][^>]*>(.*?)</div>"#)
-                .ok()?;
-        let br_re = Regex::new(r"(?i)<br\s*/?>").ok()?;
         let mut chunks = Vec::new();
-        for cap in cont_re.captures_iter(&html) {
-            let clean = unescape_xml(&XML_TAG_RE.replace_all(&br_re.replace_all(&cap[1], "\n"), ""));
+        for cap in CONT_RE.captures_iter(&html) {
+            let clean = unescape_xml(&XML_TAG_RE.replace_all(&BR_RE.replace_all(&cap[1], "\n"), ""));
             if !clean.trim().is_empty() {
                 chunks.push(clean.trim().to_string());
             }

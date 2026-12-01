@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
@@ -9,6 +11,14 @@ use reqwest::Client;
 
 use lastwave_core::{AppDatabase, DownloadedTrack, PlayableTrack};
 
+static LIB_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(4)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+});
+
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "m4a", "opus", "ogg", "wav", "aac"];
 
 pub fn scan_local_folders(folders: &[String]) -> Vec<PlayableTrack> {
@@ -16,7 +26,7 @@ pub fn scan_local_folders(folders: &[String]) -> Vec<PlayableTrack> {
     for folder in folders {
         scan_dir_recursive(Path::new(folder), &mut out);
     }
-    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    out.sort_by_cached_key(|a| a.title.to_lowercase());
     out
 }
 
@@ -89,13 +99,21 @@ pub async fn download_track_to_disk(
     let safe_title = sanitize_filename(&track.title);
     let file_path: PathBuf = dest_dir.join(format!("{safe_artist} - {safe_title}.{ext}"));
 
-    let client = Client::new();
-    let mut req = client.get(stream_url);
+    let mut req = LIB_HTTP_CLIENT.get(stream_url);
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let bytes = req.send().await?.error_for_status()?.bytes().await?;
-    std::fs::write(&file_path, &bytes)?;
+    let mut resp = req.send().await?.error_for_status()?;
+    let tmp_path = file_path.with_extension(format!("{ext}.part"));
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp_path)?);
+    let mut total_written: u64 = 0;
+    while let Some(chunk) = resp.chunk().await? {
+        file.write_all(&chunk)?;
+        total_written += chunk.len() as u64;
+    }
+    file.flush()?;
+    drop(file);
+    std::fs::rename(&tmp_path, &file_path)?;
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -110,7 +128,7 @@ pub async fn download_track_to_disk(
         album: track.album.clone(),
         artwork_url: track.artwork_url.clone(),
         file_path: file_path.to_string_lossy().to_string(),
-        file_size_bytes: bytes.len() as u64,
+        file_size_bytes: total_written,
         format_badge: ext.to_uppercase(),
         duration_ms: track.duration_ms,
         bitrate_kbps: 0,

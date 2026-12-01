@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -13,39 +14,46 @@ pub struct NoctaliaLoad {
     pub modified: Option<SystemTime>,
 }
 
+fn candidate_paths_cached() -> &'static [PathBuf] {
+    static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    PATHS.get_or_init(|| {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let cfg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".cache"));
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"));
+
+        vec![
+            cfg.join("noctalia/colors.json"),
+            cache.join("noctalia/colors.json"),
+            cfg.join("quickshell/noctalia-shell/colors.json"),
+            data.join("color-schemes/Noctalia.colors"),
+            data.join("color-schemes/noctalia.colors"),
+            cfg.join("matugen/colors.json"),
+            cfg.join("gtk-4.0/colors.css"),
+            cfg.join("gtk-3.0/colors.css"),
+        ]
+    })
+}
+
 /// Candidate locations where Noctalia / Matugen / KDE write live desktop colors.
 pub fn noctalia_candidate_paths() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let cfg = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".cache"));
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"));
-
-    vec![
-        cfg.join("noctalia/colors.json"),
-        cache.join("noctalia/colors.json"),
-        cfg.join("quickshell/noctalia-shell/colors.json"),
-        data.join("color-schemes/Noctalia.colors"),
-        data.join("color-schemes/noctalia.colors"),
-        cfg.join("matugen/colors.json"),
-        cfg.join("gtk-4.0/colors.css"),
-        cfg.join("gtk-3.0/colors.css"),
-    ]
+    candidate_paths_cached().to_vec()
 }
 
 /// Returns the first existing Noctalia color source file and its modification time.
 pub fn detect_noctalia_source() -> Option<(PathBuf, Option<SystemTime>)> {
-    for path in noctalia_candidate_paths() {
-        if let Ok(meta) = std::fs::metadata(&path) {
+    for path in candidate_paths_cached() {
+        if let Ok(meta) = std::fs::metadata(path) {
             if meta.is_file() {
-                return Some((path, meta.modified().ok()));
+                return Some((path.clone(), meta.modified().ok()));
             }
         }
     }
@@ -54,11 +62,11 @@ pub fn detect_noctalia_source() -> Option<(PathBuf, Option<SystemTime>)> {
 
 /// Loads the live Noctalia color palette from disk, or returns None if unavailable.
 pub fn load_noctalia_palette() -> Option<NoctaliaLoad> {
-    for path in noctalia_candidate_paths() {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+    for path in candidate_paths_cached() {
+        let Ok(raw) = std::fs::read_to_string(path) else {
             continue;
         };
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         let palette = match path.extension().and_then(|e| e.to_str()) {
             Some("json") => parse_noctalia_json(&raw),
             Some("colors") => parse_kde_colors(&raw),
@@ -68,7 +76,7 @@ pub fn load_noctalia_palette() -> Option<NoctaliaLoad> {
         if let Some(palette) = palette {
             return Some(NoctaliaLoad {
                 palette,
-                source_path: Some(path),
+                source_path: Some(path.clone()),
                 modified,
             });
         }
@@ -82,7 +90,7 @@ pub fn load_noctalia_palette_or_default() -> WavePalette {
         .unwrap_or_else(default_noctalia_fallback)
 }
 
-fn default_noctalia_fallback() -> WavePalette {
+pub fn default_noctalia_fallback() -> WavePalette {
     WavePalette {
         background: 0x14140C,
         background_deep: 0x0F0F09,

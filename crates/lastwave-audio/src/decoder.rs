@@ -16,7 +16,7 @@ static STREAM_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 use anyhow::{Context, Result};
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{AudioBufferRef, SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
@@ -25,7 +25,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-const MAX_PCM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PCM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PREFETCH_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DecodedAudio {
@@ -100,6 +101,7 @@ impl StreamingPcm {
 
 struct ByteBufferState {
     buf: Vec<u8>,
+    decoder_pos: u64,
     total_len: Option<u64>,
     eof: bool,
     error: Option<String>,
@@ -109,6 +111,7 @@ struct ByteBufferState {
 #[derive(Clone)]
 pub struct ProgressiveByteStream {
     shared: Arc<(Mutex<ByteBufferState>, Condvar)>,
+    window_notify: Arc<tokio::sync::Notify>,
     pos: u64,
 }
 
@@ -117,6 +120,7 @@ impl ProgressiveByteStream {
         let shared = Arc::new((
             Mutex::new(ByteBufferState {
                 buf: Vec::new(),
+                decoder_pos: 0,
                 total_len,
                 eof: false,
                 error: None,
@@ -124,18 +128,24 @@ impl ProgressiveByteStream {
             }),
             Condvar::new(),
         ));
+        let window_notify = Arc::new(tokio::sync::Notify::new());
         (
             Self {
                 shared: Arc::clone(&shared),
+                window_notify: Arc::clone(&window_notify),
                 pos: 0,
             },
-            ProgressiveByteWriter { shared },
+            ProgressiveByteWriter {
+                shared,
+                window_notify,
+            },
         )
     }
 }
 
 pub struct ProgressiveByteWriter {
     shared: Arc<(Mutex<ByteBufferState>, Condvar)>,
+    window_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ProgressiveByteWriter {
@@ -149,7 +159,9 @@ impl ProgressiveByteWriter {
     pub fn push(&self, chunk: &[u8]) {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap();
-        st.buf.extend_from_slice(chunk);
+        if !st.aborted {
+            st.buf.extend_from_slice(chunk);
+        }
         cv.notify_all();
     }
 
@@ -159,6 +171,7 @@ impl ProgressiveByteWriter {
         st.eof = true;
         st.buf.shrink_to_fit();
         cv.notify_all();
+        self.window_notify.notify_waiters();
     }
 
     pub fn fail(&self, msg: String) {
@@ -167,6 +180,7 @@ impl ProgressiveByteWriter {
         st.error = Some(msg);
         st.eof = true;
         cv.notify_all();
+        self.window_notify.notify_waiters();
     }
 
     pub fn abort(&self) {
@@ -174,11 +188,29 @@ impl ProgressiveByteWriter {
         let mut st = lock.lock().unwrap();
         st.aborted = true;
         st.eof = true;
+        st.buf = Vec::new();
         cv.notify_all();
+        self.window_notify.notify_waiters();
     }
 
     pub fn is_aborted(&self) -> bool {
         self.shared.0.lock().unwrap().aborted
+    }
+
+    pub async fn wait_for_window(&self) {
+        loop {
+            let notified = self.window_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.shared.0.lock().unwrap();
+                let buffered_ahead = st.buf.len().saturating_sub(st.decoder_pos as usize);
+                if st.aborted || st.eof || buffered_ahead < MAX_PREFETCH_BYTES {
+                    return;
+                }
+            }
+            notified.await;
+        }
     }
 }
 
@@ -201,6 +233,12 @@ impl Read for ProgressiveByteStream {
                 let n = avail.min(out.len());
                 out[..n].copy_from_slice(&st.buf[pos..pos + n]);
                 self.pos += n as u64;
+                if self.pos > st.decoder_pos {
+                    st.decoder_pos = self.pos;
+                }
+                if st.buf.len().saturating_sub(st.decoder_pos as usize) < MAX_PREFETCH_BYTES {
+                    self.window_notify.notify_waiters();
+                }
                 return Ok(n);
             }
             if st.eof {
@@ -214,7 +252,7 @@ impl Read for ProgressiveByteStream {
 impl Seek for ProgressiveByteStream {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let (lock, _) = &*self.shared;
-        let st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap();
         let base_len = st.total_len.unwrap_or(st.buf.len() as u64) as i64;
         let next: i64 = match pos {
             SeekFrom::Start(offset) => offset as i64,
@@ -228,6 +266,8 @@ impl Seek for ProgressiveByteStream {
             ));
         }
         self.pos = next as u64;
+        st.decoder_pos = self.pos;
+        self.window_notify.notify_waiters();
         Ok(self.pos)
     }
 }
@@ -339,7 +379,7 @@ where
     let flush_threshold_samples = (sample_rate as usize / 12).max(4096) * ch_usize;
     let mut pending_samples: Vec<f32> = Vec::with_capacity(flush_threshold_samples * 2);
     let mut total_decoded_samples: usize = 0;
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut sample_buf: Option<(SampleBuffer<f32>, SignalSpec, usize)> = None;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -455,28 +495,21 @@ where
 
         match decoder.decode(&packet) {
             Ok(decoded) => {
-                if sample_buf.is_none() {
-                    let spec = *decoded.spec();
-                    let capacity = decoded.capacity() as u64;
-                    sample_buf = Some(SampleBuffer::<f32>::new(capacity, spec));
-                }
-                if let Some(buf) = sample_buf.as_mut() {
-                    buf.copy_interleaved_ref(decoded);
-                    pending_samples.extend_from_slice(buf.samples());
-                    total_decoded_samples += buf.samples().len();
+                let samples = copy_decoded_interleaved(decoded, &mut sample_buf);
+                pending_samples.extend_from_slice(samples);
+                total_decoded_samples += samples.len();
 
-                    let should_flush = pending_samples.len() >= flush_threshold_samples
-                        || (ready_cb.is_some() && total_decoded_samples >= min_prebuffer_samples);
-                    if should_flush {
-                        let len = {
-                            let mut data = pcm.inner.lock();
-                            data.samples.extend(pending_samples.drain(..));
-                            data.samples.len()
-                        };
-                        if len >= min_prebuffer_samples {
-                            if let Some(cb) = ready_cb.take() {
-                                cb(Arc::clone(&pcm));
-                            }
+                let should_flush = pending_samples.len() >= flush_threshold_samples
+                    || (ready_cb.is_some() && total_decoded_samples >= min_prebuffer_samples);
+                if should_flush {
+                    let len = {
+                        let mut data = pcm.inner.lock();
+                        data.samples.extend(pending_samples.drain(..));
+                        data.samples.len()
+                    };
+                    if len >= min_prebuffer_samples {
+                        if let Some(cb) = ready_cb.take() {
+                            cb(Arc::clone(&pcm));
                         }
                     }
                 }
@@ -539,6 +572,7 @@ pub async fn stream_http_chunks(
                 return Ok(());
             }
             writer.push(&chunk);
+            writer.wait_for_window().await;
         }
         writer.finish();
         return Ok(());
@@ -562,6 +596,7 @@ pub async fn stream_http_chunks(
     }
 
     while total_len.map(|tot| offset < tot).unwrap_or(true) {
+        writer.wait_for_window().await;
         if writer.is_aborted() {
             return Ok(());
         }
@@ -653,7 +688,7 @@ fn decode_mss_full(mss: MediaSourceStream, hint: Hint) -> Result<DecodedAudio> {
         symphonia::default::get_codecs().make(&codec_params, &DecoderOptions::default())?;
 
     let mut samples: Vec<f32> = Vec::new();
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut sample_buf: Option<(SampleBuffer<f32>, SignalSpec, usize)> = None;
 
     loop {
         let packet = match format.next_packet() {
@@ -676,15 +711,7 @@ fn decode_mss_full(mss: MediaSourceStream, hint: Hint) -> Result<DecodedAudio> {
 
         match decoder.decode(&packet) {
             Ok(decoded) => {
-                if sample_buf.is_none() {
-                    let spec = *decoded.spec();
-                    let capacity = decoded.capacity() as u64;
-                    sample_buf = Some(SampleBuffer::<f32>::new(capacity, spec));
-                }
-                if let Some(buf) = sample_buf.as_mut() {
-                    buf.copy_interleaved_ref(decoded);
-                    samples.extend_from_slice(buf.samples());
-                }
+                samples.extend_from_slice(copy_decoded_interleaved(decoded, &mut sample_buf));
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(_) => break,
@@ -707,6 +734,29 @@ fn decode_mss_full(mss: MediaSourceStream, hint: Hint) -> Result<DecodedAudio> {
         bit_depth,
         duration_ms: final_duration_ms,
     })
+}
+
+fn copy_decoded_interleaved<'a>(
+    decoded: AudioBufferRef<'_>,
+    sample_buf: &'a mut Option<(SampleBuffer<f32>, SignalSpec, usize)>,
+) -> &'a [f32] {
+    let spec = *decoded.spec();
+    let frames = decoded.frames();
+    let need_realloc = match sample_buf {
+        Some((_, prev_spec, cap_frames)) => *prev_spec != spec || frames > *cap_frames,
+        None => true,
+    };
+    if need_realloc {
+        let cap_frames = decoded.capacity().max(frames).max(1);
+        *sample_buf = Some((
+            SampleBuffer::<f32>::new(cap_frames as u64, spec),
+            spec,
+            cap_frames,
+        ));
+    }
+    let (buf, _, _) = sample_buf.as_mut().expect("sample_buf initialized");
+    buf.copy_interleaved_ref(decoded);
+    buf.samples()
 }
 
 #[cfg(test)]

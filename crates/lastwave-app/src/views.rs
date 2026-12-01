@@ -17,8 +17,7 @@ use lastwave_core::{
 };
 use lastwave_innertube::YouTubeMusicEntity;
 use lastwave_services::{
-    JAM_MODE_HOST_ONLY, JAM_STATIONS, JamPhase, LyricLine, LyricsProviderId, assemble_stanzas,
-    split_syllable_chars,
+    JAM_MODE_HOST_ONLY, JAM_STATIONS, JamPhase, LyricLine, LyricsProviderId, split_syllable_chars,
 };
 
 use crate::icons::{IconKind, icon_label, ui_icon};
@@ -28,8 +27,8 @@ use crate::theme::{
     resize_handle_style, scrollable_style, slider_style,
 };
 use crate::{
-    DetailView, LastWaveApp, Message, ResizeTarget, RightPanelKind, SearchFilter, TrackQueue,
-    format_ms,
+    DetailView, LastWaveApp, Message, ResizeTarget, RightPanelKind, RowTrackAction, SearchFilter,
+    TrackQueue, format_ms,
 };
 
 const TRACK_ROW_HEIGHT: f32 = 58.0;
@@ -254,12 +253,13 @@ impl canvas::Program<Message> for AudioVisualizerCanvas {
     }
 }
 
-struct LyricsFadeCanvas {
+struct LyricsFadeCanvas<'a> {
     top: bool,
     surface: Color,
+    cache: &'a canvas::Cache,
 }
 
-impl canvas::Program<Message> for LyricsFadeCanvas {
+impl canvas::Program<Message> for LyricsFadeCanvas<'_> {
     type State = ();
 
     fn draw(
@@ -270,37 +270,39 @@ impl canvas::Program<Message> for LyricsFadeCanvas {
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let h = bounds.height.max(1.0);
-        let opaque = Color {
-            a: 0.96,
-            ..self.surface
-        };
-        let clear = Color {
-            a: 0.0,
-            ..self.surface
-        };
-        let (start_col, end_col) = if self.top {
-            (opaque, clear)
-        } else {
-            (clear, opaque)
-        };
-        let grad = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
-            .add_stop(0.0, start_col)
-            .add_stop(1.0, end_col);
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), canvas::Fill::from(grad));
-        vec![frame.into_geometry()]
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let h = bounds.height.max(1.0);
+            let opaque = Color {
+                a: 0.96,
+                ..self.surface
+            };
+            let clear = Color {
+                a: 0.0,
+                ..self.surface
+            };
+            let (start_col, end_col) = if self.top {
+                (opaque, clear)
+            } else {
+                (clear, opaque)
+            };
+            let grad = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
+                .add_stop(0.0, start_col)
+                .add_stop(1.0, end_col);
+            frame.fill_rectangle(Point::ORIGIN, bounds.size(), canvas::Fill::from(grad));
+        });
+        vec![geom]
     }
 }
 
-struct EqCurveCanvas {
+struct EqCurveCanvas<'a> {
     gains: [f32; 10],
     enabled: bool,
     accent: Color,
     grid: Color,
+    cache: &'a canvas::Cache,
 }
 
-impl canvas::Program<Message> for EqCurveCanvas {
+impl canvas::Program<Message> for EqCurveCanvas<'_> {
     type State = ();
 
     fn draw(
@@ -311,43 +313,41 @@ impl canvas::Program<Message> for EqCurveCanvas {
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        let mid_y = h * 0.5;
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width;
+            let h = bounds.height;
+            let mid_y = h * 0.5;
 
-        // Center 0 dB hairline
-        let zero_line = Path::line(Point::new(0.0, mid_y), Point::new(w, mid_y));
-        frame.stroke(&zero_line, Stroke::default().with_color(self.grid).with_width(1.0));
+            let zero_line = Path::line(Point::new(0.0, mid_y), Point::new(w, mid_y));
+            frame.stroke(&zero_line, Stroke::default().with_color(self.grid).with_width(1.0));
 
-        // Curve path across 10 bands
-        let mut builder = canvas::path::Builder::new();
-        for (i, &gain) in self.gains.iter().enumerate() {
-            let x = (i as f32 / 9.0) * (w - 16.0) + 8.0;
-            let norm = if self.enabled {
-                (gain / EQ_MAX_GAIN_DB).clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            let y = mid_y - norm * (h * 0.40);
-            if i == 0 {
-                builder.move_to(Point::new(x, y));
-            } else {
-                builder.line_to(Point::new(x, y));
+            let mut builder = canvas::path::Builder::new();
+            for (i, &gain) in self.gains.iter().enumerate() {
+                let x = (i as f32 / 9.0) * (w - 16.0) + 8.0;
+                let norm = if self.enabled {
+                    (gain / EQ_MAX_GAIN_DB).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let y = mid_y - norm * (h * 0.40);
+                if i == 0 {
+                    builder.move_to(Point::new(x, y));
+                } else {
+                    builder.line_to(Point::new(x, y));
+                }
+                frame.fill(
+                    &Path::circle(Point::new(x, y), 3.5),
+                    if self.enabled { self.accent } else { self.grid },
+                );
             }
-            frame.fill(
-                &Path::circle(Point::new(x, y), 3.5),
-                if self.enabled { self.accent } else { self.grid },
+            frame.stroke(
+                &builder.build(),
+                Stroke::default()
+                    .with_color(if self.enabled { self.accent } else { self.grid })
+                    .with_width(2.0),
             );
-        }
-        frame.stroke(
-            &builder.build(),
-            Stroke::default()
-                .with_color(if self.enabled { self.accent } else { self.grid })
-                .with_width(2.0),
-        );
-
-        vec![frame.into_geometry()]
+        });
+        vec![geom]
     }
 }
 
@@ -786,17 +786,17 @@ impl LastWaveApp {
             if liked { c.accent } else { c.text_tertiary },
         ))
         .padding([5, 8])
-        .on_press(Message::ToggleLike(track.clone()))
+        .on_press(Message::QueueRowAction(RowTrackAction::Like, Arc::clone(queue), idx))
         .style(nav_button_style(c, liked));
 
         let queue_btn = button(text("+Q").size(11))
             .padding([6, 8])
-            .on_press(Message::QueueTrack(track.clone()))
+            .on_press(Message::QueueRowAction(RowTrackAction::Queue, Arc::clone(queue), idx))
             .style(pill_button_style(c, false));
 
         let save_btn = button(text("Save").size(11))
             .padding([6, 8])
-            .on_press(Message::AddTrackToFirstPlaylist(track.clone()))
+            .on_press(Message::QueueRowAction(RowTrackAction::SaveFirst, Arc::clone(queue), idx))
             .style(pill_button_style(c, false));
 
         let menu_btn = button(ui_icon(IconKind::MoreDots, 15.0, c.text_primary))
@@ -812,7 +812,7 @@ impl LastWaveApp {
             row_el = row_el.push(
                 button(text("DL").size(11))
                     .padding([6, 8])
-                    .on_press(Message::DownloadTrack(track.clone()))
+                    .on_press(Message::QueueRowAction(RowTrackAction::Download, Arc::clone(queue), idx))
                     .style(pill_button_style(c, false)),
             );
         }
@@ -2520,12 +2520,12 @@ impl LastWaveApp {
                 let active_time = active_line_idx
                     .and_then(|i| lyr.lines.get(i))
                     .map(|l| l.time_ms);
-                let stanzas = assemble_stanzas(&lyr.lines);
+                let stanzas = &self.lyrics_stanzas;
 
                 let mut active_group_idx: usize = 0;
                 if let Some(at) = active_time {
                     let mut g_idx = 0usize;
-                    for st in &stanzas {
+                    for st in stanzas {
                         for grp in &st.groups {
                             if grp.lead_line.time_ms <= at {
                                 active_group_idx = g_idx;
@@ -2546,7 +2546,7 @@ impl LastWaveApp {
                 let following = self.lyrics_auto_follow;
 
                 for stanza in stanzas {
-                    for group in stanza.groups {
+                    for group in &stanza.groups {
                         let line = &group.lead_line;
                         let is_break = flat_idx > 0 && (line.time_ms - prev_end_ms) > 4500;
                         if is_break {
@@ -2675,6 +2675,7 @@ impl LastWaveApp {
                 let top_fade = Canvas::new(LyricsFadeCanvas {
                     top: true,
                     surface: fade_surface,
+                    cache: &self.top_fade_cache,
                 })
                 .width(Length::Fill)
                 .height(Length::Fixed(58.0));
@@ -2684,6 +2685,7 @@ impl LastWaveApp {
                     Canvas::new(LyricsFadeCanvas {
                         top: false,
                         surface: fade_surface,
+                        cache: &self.bottom_fade_cache,
                     })
                     .width(Length::Fill)
                     .height(Length::Fixed(64.0)),
@@ -3048,6 +3050,7 @@ impl LastWaveApp {
                     enabled: self.prefs.lw_eq_enabled,
                     accent: c.success,
                     grid: c.outline,
+                    cache: &self.eq_curve_cache,
                 })
                 .width(Length::Fill)
                 .height(Length::Fixed(90.0)),
@@ -3136,7 +3139,25 @@ impl LastWaveApp {
             .align_y(Alignment::Center),
         );
 
-        for (idx, t) in self.snap.queue.iter().enumerate() {
+        let q_len = self.snap.queue.len();
+        let win_start = if q_len > 100 {
+            self.snap.queue_index.saturating_sub(25)
+        } else {
+            0
+        };
+        let win_end = (win_start + 100).min(q_len);
+        if win_start > 0 {
+            col = col.push(
+                text(format!("... {win_start} earlier tracks ..."))
+                    .size(11)
+                    .color(c.text_tertiary),
+            );
+        }
+        for (idx, t) in self.snap.queue[win_start..win_end]
+            .iter()
+            .enumerate()
+            .map(|(offset, t)| (win_start + offset, t))
+        {
             let active = idx == self.snap.queue_index;
             col = col.push(
                 row![
@@ -3251,9 +3272,8 @@ impl LastWaveApp {
             } else if lyr.is_synced {
                 let pos_ms = self.snap.position_ms as i64;
                 let active_idx = lyr.active_line_index(pos_ms);
-                let stanzas = assemble_stanzas(&lyr.lines);
-                for stanza in stanzas {
-                    for group in stanza.groups {
+                for stanza in &self.lyrics_stanzas {
+                    for group in &stanza.groups {
                         let line = &group.lead_line;
                         let is_active = active_idx
                             .and_then(|ai| lyr.lines.get(ai))

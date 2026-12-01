@@ -823,12 +823,13 @@ impl SpotifyWebApi {
         known_hash: &str,
         variables: &Value,
     ) -> Result<Value> {
-        let (personal, _) = self.auth.personal_token(sp_dc, remembered_secret).await?;
-        let client_tok = self.auth.client_token(device_id).await;
+        let mut refreshed_auth = false;
+        let (mut personal, _) = self.auth.personal_token(sp_dc, remembered_secret).await?;
+        let mut client_tok = self.auth.client_token(device_id).await;
+        let vars_str = serde_json::to_string(variables)?;
 
         for refresh in [false, true] {
             let hash = self.auth.query_hash(operation, known_hash, refresh).await;
-            let vars_str = serde_json::to_string(variables)?;
             let ext_str = serde_json::to_string(&json!({
                 "persistedQuery": {
                     "version": 1,
@@ -855,13 +856,22 @@ impl SpotifyWebApi {
             let status = resp.status();
             if status.is_success() {
                 let json: Value = resp.json().await?;
-                if json.get("errors").is_none() || refresh {
-                    return Ok(json);
+                if let Some(errs) = json.get("errors") {
+                    if !refresh {
+                        continue;
+                    }
+                    anyhow::bail!("Spotify Pathfinder {operation} GraphQL error: {errs}");
                 }
-                continue;
+                return Ok(json);
             }
             if status.as_u16() == 401 {
                 self.auth.invalidate();
+                if !refreshed_auth {
+                    refreshed_auth = true;
+                    personal = self.auth.personal_token(sp_dc, remembered_secret).await?.0;
+                    client_tok = self.auth.client_token(device_id).await;
+                    continue;
+                }
                 anyhow::bail!("Spotify access token expired or unauthorized (HTTP 401).");
             }
             if !refresh {
@@ -1099,53 +1109,86 @@ impl SpotifyWebApi {
         remembered_secret: &str,
         device_id: &str,
     ) -> Result<SpotifyPlaylistContent> {
-        let mut tracks = Vec::new();
-        let mut offset = 0usize;
-        let mut total = usize::MAX;
-
-        for page in 0..40 {
-            if offset >= total {
-                break;
-            }
-            let vars = json!({
-                "offset": offset,
-                "limit": 50
-            });
-            let root = self
-                .pathfinder_query(
-                    sp_dc,
-                    remembered_secret,
-                    device_id,
-                    "fetchLibraryTracks",
-                    KNOWN_LIKED_HASH,
-                    &vars,
-                )
-                .await?;
-            let Some(lib_tracks) = root.pointer("/data/me/library/tracks") else {
-                if page == 0 {
-                    anyhow::bail!("Spotify returned no library tracks data.");
-                }
-                break;
-            };
-            total = lib_tracks
-                .get("totalCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let Some(items) = lib_tracks.get("items").and_then(Value::as_array) else {
-                break;
-            };
-            if items.is_empty() {
-                break;
-            }
+        const PAGE_SIZE: usize = 50;
+        const MAX_PAGES: usize = 40;
+        let first = self
+            .pathfinder_query(
+                sp_dc,
+                remembered_secret,
+                device_id,
+                "fetchLibraryTracks",
+                KNOWN_LIKED_HASH,
+                &json!({ "offset": 0, "limit": PAGE_SIZE }),
+            )
+            .await?;
+        let lib_tracks = first
+            .pointer("/data/me/library/tracks")
+            .ok_or_else(|| anyhow::anyhow!("Spotify returned no library tracks data."))?;
+        let total = lib_tracks
+            .get("totalCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let capped_total = total.min(PAGE_SIZE * MAX_PAGES);
+        let mut tracks = Vec::with_capacity(capped_total);
+        if let Some(items) = lib_tracks.get("items").and_then(Value::as_array) {
             for it in items {
-                let data = it
-                    .pointer("/track/data")
-                    .or_else(|| it.get("track"));
+                let data = it.pointer("/track/data").or_else(|| it.get("track"));
                 if let Some(row) = data.and_then(parse_spotify_track_row) {
                     tracks.push(row);
                 }
             }
-            offset += items.len();
+        }
+
+        // Fetch remaining pages with bounded concurrency (3 pages in flight) in order.
+        let mut next_offset = tracks.len().max(PAGE_SIZE);
+        let offsets: Vec<usize> = (next_offset..capped_total).step_by(PAGE_SIZE).collect();
+        for batch in offsets.chunks(3) {
+            let mut set = tokio::task::JoinSet::new();
+            for &off in batch {
+                let api = Self {
+                    auth: self.auth.clone(),
+                };
+                let sp_dc = sp_dc.to_string();
+                let rem = remembered_secret.to_string();
+                let did = device_id.to_string();
+                set.spawn(async move {
+                    let root = api
+                        .pathfinder_query(
+                            &sp_dc,
+                            &rem,
+                            &did,
+                            "fetchLibraryTracks",
+                            KNOWN_LIKED_HASH,
+                            &json!({ "offset": off, "limit": PAGE_SIZE }),
+                        )
+                        .await?;
+                    let mut rows = Vec::with_capacity(PAGE_SIZE);
+                    if let Some(items) = root
+                        .pointer("/data/me/library/tracks/items")
+                        .and_then(Value::as_array)
+                    {
+                        for it in items {
+                            let data = it.pointer("/track/data").or_else(|| it.get("track"));
+                            if let Some(row) = data.and_then(parse_spotify_track_row) {
+                                rows.push(row);
+                            }
+                        }
+                    }
+                    Ok::<(usize, Vec<SpotifyTrackRow>), anyhow::Error>((off, rows))
+                });
+            }
+            let mut page_results = Vec::with_capacity(batch.len());
+            while let Some(res) = set.join_next().await {
+                if let Ok(Ok(pair)) = res {
+                    page_results.push(pair);
+                }
+            }
+            page_results.sort_by_key(|(off, _)| *off);
+            for (_, rows) in page_results {
+                tracks.extend(rows);
+            }
+            next_offset += batch.len() * PAGE_SIZE;
+            let _ = next_offset;
         }
 
         Ok(SpotifyPlaylistContent {

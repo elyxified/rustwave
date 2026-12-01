@@ -81,10 +81,10 @@ impl DiscordIpcClient {
     }
 
     pub async fn connect(client_id: &str) -> Option<Self> {
-        for path in Self::socket_candidates() {
-            if !path.exists() {
-                continue;
-            }
+        let candidates = tokio::task::spawn_blocking(Self::socket_candidates)
+            .await
+            .unwrap_or_default();
+        for path in candidates {
             let Ok(stream) = UnixStream::connect(&path).await else {
                 continue;
             };
@@ -402,7 +402,14 @@ impl DiscordPresenceHandle {
     }
 
     pub fn clear(&self) {
-        let _ = self.tx.send(PresenceDesired::default());
+        self.tx.send_if_modified(|cur| {
+            if !cur.enabled && !cur.is_playing && cur.title.is_empty() {
+                false
+            } else {
+                *cur = PresenceDesired::default();
+                true
+            }
+        });
     }
 }
 

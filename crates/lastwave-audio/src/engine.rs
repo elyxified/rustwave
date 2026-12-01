@@ -105,6 +105,7 @@ pub enum AudioCommand {
 struct SharedAudioBuffer {
     audio: Option<Arc<StreamingPcm>>,
     cursor_frame: usize,
+    cursor_frac: f64,
     sample_rate_out: u32,
     channels_out: u16,
     eq_chain: BiquadEqChain,
@@ -118,11 +119,171 @@ struct SharedAudioBuffer {
     vu_level: f32,
 }
 
+struct ShuffleTracker {
+    order: Vec<usize>,
+    pos: usize,
+    rng: u64,
+}
+
+impl ShuffleTracker {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Self {
+            order: Vec::new(),
+            pos: 0,
+            rng: nanos ^ 0xA076_1D64_78BD_642F,
+        }
+    }
+
+    fn shuffle_slice(rng: &mut u64, slice: &mut [usize]) {
+        for i in (1..slice.len()).rev() {
+            let j = (Self::next_u64_with(rng) % ((i + 1) as u64)) as usize;
+            slice.swap(i, j);
+        }
+    }
+
+    #[inline]
+    fn next_u64_with(rng: &mut u64) -> u64 {
+        let mut x = *rng;
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *rng = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn rebuild(&mut self, len: usize, current_idx: usize) {
+        self.order = (0..len).collect();
+        self.pos = 0;
+        if len <= 1 {
+            return;
+        }
+        let anchor = current_idx.min(len - 1);
+        self.order.swap(0, anchor);
+        Self::shuffle_slice(&mut self.rng, &mut self.order[1..]);
+    }
+
+    fn extend_tail(&mut self, old_len: usize, new_len: usize, current_idx: usize) {
+        if self.order.len() != old_len {
+            self.rebuild(new_len, current_idx);
+            return;
+        }
+        for i in old_len..new_len {
+            self.order.push(i);
+        }
+        if self.pos + 1 < self.order.len() {
+            Self::shuffle_slice(&mut self.rng, &mut self.order[self.pos + 1..]);
+        }
+    }
+
+    fn insert_next(&mut self, insert_idx: usize, new_len: usize, current_idx: usize) {
+        if self.order.len() + 1 != new_len {
+            self.rebuild(new_len, current_idx);
+            return;
+        }
+        for item in &mut self.order {
+            if *item >= insert_idx {
+                *item += 1;
+            }
+        }
+        let at = (self.pos + 1).min(self.order.len());
+        self.order.insert(at, insert_idx);
+    }
+
+    fn remove_at(&mut self, removed_idx: usize, new_len: usize, current_idx: usize) {
+        if new_len == 0 {
+            self.order.clear();
+            self.pos = 0;
+            return;
+        }
+        let Some(pos_in_order) = self.order.iter().position(|&x| x == removed_idx) else {
+            self.rebuild(new_len, current_idx);
+            return;
+        };
+        self.order.remove(pos_in_order);
+        for item in &mut self.order {
+            if *item > removed_idx {
+                *item -= 1;
+            }
+        }
+        if self.order.len() != new_len {
+            self.rebuild(new_len, current_idx);
+            return;
+        }
+        if pos_in_order < self.pos {
+            self.pos = self.pos.saturating_sub(1);
+        } else if self.pos >= self.order.len() {
+            self.pos = self.order.len().saturating_sub(1);
+        }
+    }
+
+    fn sync_jump(&mut self, len: usize, idx: usize) {
+        if self.order.len() != len {
+            self.rebuild(len, idx);
+            return;
+        }
+        if let Some(found) = self.order.iter().position(|&x| x == idx) {
+            self.pos = found;
+        } else {
+            self.rebuild(len, idx);
+        }
+    }
+
+    fn next_index(&mut self, len: usize, current_idx: usize, repeat: RepeatMode) -> Option<usize> {
+        if len <= 1 {
+            return (len == 1 && repeat != RepeatMode::Off).then_some(0);
+        }
+        if self.order.len() != len {
+            self.rebuild(len, current_idx);
+        }
+        if self.pos + 1 < self.order.len() {
+            self.pos += 1;
+            return Some(self.order[self.pos]);
+        }
+        if repeat == RepeatMode::All {
+            self.order = (0..len).collect();
+            Self::shuffle_slice(&mut self.rng, &mut self.order);
+            if self.order[0] == current_idx && len > 1 {
+                let swap_with = 1 + (Self::next_u64_with(&mut self.rng) as usize % (len - 1));
+                self.order.swap(0, swap_with);
+            }
+            self.pos = 0;
+            return Some(self.order[0]);
+        }
+        None
+    }
+
+    fn prev_index(&mut self, len: usize, current_idx: usize, repeat: RepeatMode) -> Option<usize> {
+        if len <= 1 {
+            return None;
+        }
+        if self.order.len() != len {
+            self.rebuild(len, current_idx);
+        }
+        if self.pos > 0 {
+            self.pos -= 1;
+            return Some(self.order[self.pos]);
+        }
+        if repeat == RepeatMode::All {
+            self.pos = self.order.len() - 1;
+            return Some(self.order[self.pos]);
+        }
+        None
+    }
+}
+
 /// Pure-Rust CPAL + Symphonia + Biquad progressive audio playback engine.
 #[derive(Clone)]
 pub struct AudioEngine {
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
     shared: Arc<Mutex<SharedAudioBuffer>>,
+    shuffle: Arc<Mutex<ShuffleTracker>>,
     playing_flag: Arc<AtomicBool>,
     position_ms_atomic: Arc<AtomicU64>,
     duration_ms_atomic: Arc<AtomicU64>,
@@ -131,6 +292,7 @@ pub struct AudioEngine {
     meta_version: Arc<AtomicU64>,
     generation: Arc<AtomicU64>,
     active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_http_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     _stream_holder: Arc<Mutex<Option<SendStream>>>,
 }
 
@@ -150,6 +312,7 @@ impl AudioEngine {
         let shared = Arc::new(Mutex::new(SharedAudioBuffer {
             audio: None,
             cursor_frame: 0,
+            cursor_frac: 0.0,
             sample_rate_out: 48_000,
             channels_out: 2,
             eq_chain,
@@ -163,6 +326,7 @@ impl AudioEngine {
             vu_level: 0.0,
         }));
         let snapshot = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        let shuffle = Arc::new(Mutex::new(ShuffleTracker::new()));
         let playing_flag = Arc::new(AtomicBool::new(false));
         let position_ms_atomic = Arc::new(AtomicU64::new(0));
         let duration_ms_atomic = Arc::new(AtomicU64::new(0));
@@ -171,11 +335,13 @@ impl AudioEngine {
         let meta_version = Arc::new(AtomicU64::new(1));
         let generation = Arc::new(AtomicU64::new(0));
         let active_cancel = Arc::new(Mutex::new(None));
+        let active_http_cancel = Arc::new(Mutex::new(None));
         let stream_holder = Arc::new(Mutex::new(None));
 
         let engine = Self {
             snapshot,
             shared,
+            shuffle,
             playing_flag,
             position_ms_atomic,
             duration_ms_atomic,
@@ -184,6 +350,7 @@ impl AudioEngine {
             meta_version,
             generation,
             active_cancel,
+            active_http_cancel,
             _stream_holder: stream_holder,
         };
         engine.ensure_output_stream(None);
@@ -193,6 +360,47 @@ impl AudioEngine {
     #[inline]
     pub fn meta_version(&self) -> u64 {
         self.meta_version.load(Ordering::Acquire)
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn position_ms(&self) -> u64 {
+        self.position_ms_atomic.load(Ordering::Relaxed)
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        let d = self.duration_ms_atomic.load(Ordering::Relaxed);
+        if d > 0 {
+            d
+        } else {
+            self.snapshot.lock().duration_ms
+        }
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.snapshot.lock().volume
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.snapshot.lock().speed
+    }
+
+    pub fn shuffle_enabled(&self) -> bool {
+        self.snapshot.lock().shuffle_enabled
+    }
+
+    pub fn repeat_mode(&self) -> RepeatMode {
+        self.snapshot.lock().repeat_mode
+    }
+
+    pub fn has_current_track(&self) -> bool {
+        self.snapshot.lock().current.is_some()
+    }
+
+    pub fn current_track(&self) -> Option<PlayableTrack> {
+        self.snapshot.lock().current.clone()
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
@@ -267,11 +475,13 @@ impl AudioEngine {
             sh.is_playing = false;
             sh.audio = None;
             sh.cursor_frame = 0;
+            sh.cursor_frac = 0.0;
         }
         self.playing_flag.store(false, Ordering::Relaxed);
         self.track_finished_flag.store(false, Ordering::Relaxed);
         self.position_ms_atomic.store(position_ms.min(dur.max(position_ms)), Ordering::Relaxed);
         self.duration_ms_atomic.store(dur, Ordering::Relaxed);
+        let q_len = queue.len();
         {
             let mut snap = self.snapshot.lock();
             snap.queue = queue;
@@ -282,15 +492,175 @@ impl AudioEngine {
             snap.position_ms = position_ms;
             snap.duration_ms = dur;
             snap.last_error = None;
+            if snap.shuffle_enabled {
+                self.shuffle.lock().rebuild(q_len, idx);
+            }
         }
         self.meta_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_queue(&self, queue: Vec<PlayableTrack>, index: usize) {
         let mut snap = self.snapshot.lock();
+        let old_len = snap.queue.len();
+        let old_idx = snap.queue_index;
+        let new_len = queue.len();
+        let new_idx = index.min(new_len.saturating_sub(1));
+        let same_prefix = snap.shuffle_enabled
+            && old_len > 0
+            && new_len >= old_len
+            && new_idx == old_idx
+            && snap.queue[0].queue_key() == queue[0].queue_key()
+            && snap.queue[old_len - 1].queue_key() == queue[old_len - 1].queue_key();
+
         snap.queue = queue;
-        snap.queue_index = index.min(snap.queue.len().saturating_sub(1));
-        snap.current = snap.queue.get(snap.queue_index).cloned();
+        snap.queue_index = new_idx;
+        snap.current = snap.queue.get(new_idx).cloned();
+        if snap.shuffle_enabled {
+            let mut shuf = self.shuffle.lock();
+            if same_prefix && new_len > old_len {
+                shuf.extend_tail(old_len, new_len, new_idx);
+            } else if !(same_prefix && shuf.order.len() == new_len) {
+                shuf.rebuild(new_len, new_idx);
+            }
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Selects the next track in place using true Fisher-Yates shuffle order when enabled.
+    pub fn advance_queue_next(&self) -> Option<PlayableTrack> {
+        let mut snap = self.snapshot.lock();
+        let len = snap.queue.len();
+        if len == 0 {
+            return None;
+        }
+        let next_idx = if snap.repeat_mode == RepeatMode::One {
+            snap.queue_index
+        } else if snap.shuffle_enabled && len > 1 {
+            self.shuffle
+                .lock()
+                .next_index(len, snap.queue_index, snap.repeat_mode)?
+        } else if snap.queue_index + 1 < len {
+            snap.queue_index + 1
+        } else if snap.repeat_mode == RepeatMode::All {
+            0
+        } else {
+            return None;
+        };
+        snap.queue_index = next_idx;
+        snap.current = snap.queue.get(next_idx).cloned();
+        let out = snap.current.clone();
+        self.meta_version.fetch_add(1, Ordering::Release);
+        out
+    }
+
+    /// Walks backward through the active shuffle permutation (or sequential queue).
+    pub fn advance_queue_prev(&self) -> Option<PlayableTrack> {
+        let mut snap = self.snapshot.lock();
+        let len = snap.queue.len();
+        if len == 0 {
+            return None;
+        }
+        let prev_idx = if snap.shuffle_enabled && len > 1 {
+            self.shuffle
+                .lock()
+                .prev_index(len, snap.queue_index, snap.repeat_mode)?
+        } else if snap.queue_index > 0 {
+            snap.queue_index - 1
+        } else if snap.repeat_mode == RepeatMode::All {
+            len - 1
+        } else {
+            return None;
+        };
+        snap.queue_index = prev_idx;
+        snap.current = snap.queue.get(prev_idx).cloned();
+        let out = snap.current.clone();
+        self.meta_version.fetch_add(1, Ordering::Release);
+        out
+    }
+
+    pub fn jump_queue_index(&self, idx: usize) -> Option<PlayableTrack> {
+        let mut snap = self.snapshot.lock();
+        if idx >= snap.queue.len() {
+            return None;
+        }
+        snap.queue_index = idx;
+        snap.current = snap.queue.get(idx).cloned();
+        if snap.shuffle_enabled {
+            self.shuffle.lock().sync_jump(snap.queue.len(), idx);
+        }
+        let out = snap.current.clone();
+        self.meta_version.fetch_add(1, Ordering::Release);
+        out
+    }
+
+    pub fn insert_play_next(&self, track: PlayableTrack) -> (bool, Option<PlayableTrack>) {
+        let mut snap = self.snapshot.lock();
+        if snap.queue.is_empty() {
+            snap.queue.push(track.clone());
+            snap.queue_index = 0;
+            snap.current = Some(track.clone());
+            if snap.shuffle_enabled {
+                self.shuffle.lock().rebuild(1, 0);
+            }
+            self.meta_version.fetch_add(1, Ordering::Release);
+            return (true, Some(track));
+        }
+        let insert_at = (snap.queue_index + 1).min(snap.queue.len());
+        snap.queue.insert(insert_at, track);
+        if snap.shuffle_enabled {
+            let new_len = snap.queue.len();
+            self.shuffle.lock().insert_next(insert_at, new_len, snap.queue_index);
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+        (false, None)
+    }
+
+    pub fn append_tracks(&self, tracks: impl IntoIterator<Item = PlayableTrack>, keep_behind: Option<usize>) {
+        let mut snap = self.snapshot.lock();
+        let old_len = snap.queue.len();
+        for t in tracks {
+            snap.queue.push(t);
+        }
+        if let Some(keep) = keep_behind {
+            if snap.queue.len() > keep.saturating_add(120) && snap.queue_index > keep + 20 {
+                let drop_n = snap.queue_index - keep;
+                snap.queue.drain(..drop_n);
+                snap.queue_index -= drop_n;
+                if snap.shuffle_enabled {
+                    self.shuffle.lock().rebuild(snap.queue.len(), snap.queue_index);
+                }
+                self.meta_version.fetch_add(1, Ordering::Release);
+                return;
+            }
+        }
+        let new_len = snap.queue.len();
+        if new_len > old_len && snap.shuffle_enabled {
+            self.shuffle.lock().extend_tail(old_len, new_len, snap.queue_index);
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn remove_queue_at(&self, idx: usize) {
+        let mut snap = self.snapshot.lock();
+        if idx >= snap.queue.len() {
+            return;
+        }
+        snap.queue.remove(idx);
+        let new_len = snap.queue.len();
+        if new_len == 0 {
+            snap.queue_index = 0;
+            snap.current = None;
+        } else {
+            if idx < snap.queue_index {
+                snap.queue_index -= 1;
+            } else if snap.queue_index >= new_len {
+                snap.queue_index = new_len - 1;
+            }
+            snap.current = snap.queue.get(snap.queue_index).cloned();
+        }
+        if snap.shuffle_enabled {
+            self.shuffle.lock().remove_at(idx, new_len, snap.queue_index);
+        }
         self.meta_version.fetch_add(1, Ordering::Release);
     }
 
@@ -330,6 +700,9 @@ impl AudioEngine {
         if let Some(prev) = self.active_cancel.lock().take() {
             prev.store(true, Ordering::Relaxed);
         }
+        if let Some(prev_http) = self.active_http_cancel.lock().take() {
+            let _ = prev_http.send(true);
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         *self.active_cancel.lock() = Some(Arc::clone(&cancel));
 
@@ -342,13 +715,18 @@ impl AudioEngine {
             snap.duration_ms = track.duration_ms;
             snap.position_ms = 0;
         }
-        {
+        let prev_pcm = {
             let mut sh = self.shared.lock();
             sh.is_playing = false;
-            if let Some(prev_pcm) = sh.audio.take() {
-                prev_pcm.wake_decoder();
-            }
+            let prev = sh.audio.take();
             sh.cursor_frame = 0;
+            sh.cursor_frac = 0.0;
+            prev
+        };
+        if let Some(prev) = prev_pcm {
+            prev.wake_decoder();
+            drop(prev);
+            trim_heap_after_drop();
         }
         self.playing_flag.store(false, Ordering::Relaxed);
         self.track_finished_flag.store(false, Ordering::Relaxed);
@@ -363,25 +741,30 @@ impl AudioEngine {
             let (byte_stream, writer) = ProgressiveByteStream::new(None);
             let writer = Arc::new(writer);
             let url = source_url_or_path;
-            let cancel_http = Arc::clone(&cancel);
+            let (http_tx, mut http_rx) = tokio::sync::watch::channel(false);
+            *self.active_http_cancel.lock() = Some(http_tx);
             let engine_err = engine.clone();
             let writer_abort = Arc::clone(&writer);
+            let writer_err = Arc::clone(&writer);
             tokio::spawn(async move {
-                tokio::spawn(async move {
-                    while !cancel_http.load(Ordering::Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
+                let mut stream_fut = Box::pin(stream_http_chunks(url, headers, Arc::clone(&writer)));
+                tokio::select! {
+                    biased;
+                    _ = wait_http_cancel(&mut http_rx) => {
+                        writer_abort.abort();
                     }
-                    writer_abort.abort();
-                });
-                if let Err(err) = stream_http_chunks(url, headers, Arc::clone(&writer)).await {
-                    writer.fail(err.to_string());
-                    if engine_err.generation.load(Ordering::Relaxed) == play_gen {
-                        let mut snap = engine_err.snapshot.lock();
-                        snap.is_loading = false;
-                        snap.is_playing = false;
-                        snap.last_error = Some(err.to_string());
-                        engine_err.playing_flag.store(false, Ordering::Relaxed);
-                        engine_err.meta_version.fetch_add(1, Ordering::Release);
+                    res = &mut stream_fut => {
+                        if let Err(err) = res {
+                            writer_err.fail(err.to_string());
+                            if engine_err.generation.load(Ordering::Relaxed) == play_gen {
+                                let mut snap = engine_err.snapshot.lock();
+                                snap.is_loading = false;
+                                snap.is_playing = false;
+                                snap.last_error = Some(err.to_string());
+                                engine_err.playing_flag.store(false, Ordering::Relaxed);
+                                engine_err.meta_version.fetch_add(1, Ordering::Release);
+                            }
+                        }
                     }
                 }
             });
@@ -412,9 +795,10 @@ impl AudioEngine {
                         engine.meta_version.fetch_add(1, Ordering::Release);
                     }
                 }
+                trim_heap_after_drop();
             });
         } else {
-            // Stream local files via the bounded 16 MiB PCM window instead of loading
+            // Stream local files via the bounded 4 MiB PCM window instead of loading
             // an entire uncompressed Hi-Res FLAC/WAV file into memory at once.
             let p = PathBuf::from(source_url_or_path);
             let cancel_dec = Arc::clone(&cancel);
@@ -460,6 +844,7 @@ impl AudioEngine {
                         engine.meta_version.fetch_add(1, Ordering::Release);
                     }
                 }
+                trim_heap_after_drop();
             });
         }
     }
@@ -484,6 +869,7 @@ impl AudioEngine {
             let mut sh = self.shared.lock();
             sh.audio = Some(pcm);
             sh.cursor_frame = 0;
+            sh.cursor_frac = 0.0;
             sh.is_playing = true;
             sh.eq_chain = BiquadEqChain::new(
                 sh.sample_rate_out,
@@ -562,12 +948,14 @@ impl AudioEngine {
             let buf_end_frame = d.base_frame + (d.samples.len() / ch);
             if target_frame >= d.base_frame && target_frame < buf_end_frame {
                 sh.cursor_frame = target_frame;
+                sh.cursor_frac = 0.0;
                 audio.playback_frame_hint.store(target_frame, Ordering::Relaxed);
             } else {
                 d.samples.clear();
                 d.base_frame = target_frame;
                 d.finished = false;
                 sh.cursor_frame = target_frame;
+                sh.cursor_frac = 0.0;
                 audio.playback_frame_hint.store(target_frame, Ordering::Relaxed);
                 audio.seek_request_ms.store(pos_ms as i64, Ordering::Release);
                 audio.wake_decoder();
@@ -668,14 +1056,22 @@ impl AudioEngine {
     pub fn toggle_shuffle(&self) -> bool {
         let mut snap = self.snapshot.lock();
         snap.shuffle_enabled = !snap.shuffle_enabled;
+        if snap.shuffle_enabled {
+            self.shuffle.lock().rebuild(snap.queue.len(), snap.queue_index);
+        }
         self.meta_version.fetch_add(1, Ordering::Release);
         snap.shuffle_enabled
     }
 
     pub fn set_shuffle(&self, enabled: bool) {
         let mut snap = self.snapshot.lock();
-        snap.shuffle_enabled = enabled;
-        self.meta_version.fetch_add(1, Ordering::Release);
+        if snap.shuffle_enabled != enabled {
+            snap.shuffle_enabled = enabled;
+            if enabled {
+                self.shuffle.lock().rebuild(snap.queue.len(), snap.queue_index);
+            }
+            self.meta_version.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn ensure_output_stream(&self, preferred_device_name: Option<&str>) {
@@ -798,10 +1194,10 @@ impl AudioEngine {
                 }
 
                 let rate_ratio = (src_rate as f64 * speed) / dst_rate;
-                let mut pos_f = cursor as f64;
+                let mut pos_f = cursor as f64 + sh.cursor_frac;
                 let mut reached_end = false;
 
-                if (rate_ratio - 1.0).abs() < 1e-4 && src_ch == dst_ch {
+                if (rate_ratio - 1.0).abs() < 1e-4 && src_ch == dst_ch && sh.cursor_frac < 1e-6 {
                     let avail = win_frames.saturating_sub(cursor - win_start);
                     let copy_frames = out_frames.min(avail);
                     let src_base = (cursor - win_start) * src_ch;
@@ -816,7 +1212,7 @@ impl AudioEngine {
                             track_finished_flag.store(true, Ordering::Release);
                         }
                     }
-                    pos_f += copy_frames as f64;
+                    pos_f = cursor as f64 + copy_frames as f64;
                 } else {
                     for f in 0..out_frames {
                         let abs_idx = pos_f.floor() as usize;
@@ -840,23 +1236,33 @@ impl AudioEngine {
                         let local0 = local1.saturating_sub(1);
                         let local2 = (local1 + 1).min(win_frames - 1);
                         let local3 = (local1 + 2).min(win_frames - 1);
+                        let row0 = &scratch_src[local0 * src_ch..local0 * src_ch + src_ch];
+                        let row1 = &scratch_src[local1 * src_ch..local1 * src_ch + src_ch];
+                        let row2 = &scratch_src[local2 * src_ch..local2 * src_ch + src_ch];
+                        let row3 = &scratch_src[local3 * src_ch..local3 * src_ch + src_ch];
                         for c in 0..dst_ch {
-                            let sc = c.min(src_ch - 1);
-                            let y0 = scratch_src[local0 * src_ch + sc];
-                            let y1 = scratch_src[local1 * src_ch + sc];
-                            let y2 = scratch_src[local2 * src_ch + sc];
-                            let y3 = scratch_src[local3 * src_ch + sc];
+                            let y0 = sample_channel(row0, src_ch, dst_ch, c);
+                            let y1 = sample_channel(row1, src_ch, dst_ch, c);
+                            let y2 = sample_channel(row2, src_ch, dst_ch, c);
+                            let y3 = sample_channel(row3, src_ch, dst_ch, c);
                             data[f * dst_ch + c] = catmull_rom(y0, y1, y2, y3, t);
                         }
                         pos_f += rate_ratio;
                     }
                 }
 
-                sh.cursor_frame = if reached_end && !finished {
-                    total_src_frames
+                if reached_end && !finished {
+                    sh.cursor_frame = total_src_frames;
+                    sh.cursor_frac = 0.0;
                 } else {
-                    (pos_f.floor() as usize).min(total_src_frames)
-                };
+                    let floored = (pos_f.floor().max(0.0) as usize).min(total_src_frames);
+                    sh.cursor_frame = floored;
+                    sh.cursor_frac = if floored >= total_src_frames {
+                        0.0
+                    } else {
+                        (pos_f - floored as f64).clamp(0.0, 0.999_999)
+                    };
+                }
                 pcm.playback_frame_hint.store(sh.cursor_frame, Ordering::Relaxed);
                 if total_src_frames.saturating_sub(sh.cursor_frame) < (src_rate as usize * 8) {
                     pcm.wake_decoder();
@@ -905,6 +1311,25 @@ fn copy_deque_range(dq: &VecDeque<f32>, start: usize, end: usize, dst: &mut Vec<
 }
 
 #[inline]
+fn sample_channel(frame: &[f32], src_ch: usize, dst_ch: usize, dst_c: usize) -> f32 {
+    if src_ch == dst_ch {
+        return frame[dst_c];
+    }
+    if src_ch == 1 {
+        return if dst_c < 2 { frame[0] } else { 0.0 };
+    }
+    if dst_ch == 2 && src_ch >= 5 {
+        // ITU-R BS.775 stereo downmix for 5.1+ sources (FL, FR, FC, LFE, SL, SR)
+        let center = frame[2] * 0.707;
+        return match dst_c {
+            0 => (frame[0] + center + frame[4] * 0.707) * 0.6,
+            _ => (frame[1] + center + frame[5] * 0.707) * 0.6,
+        };
+    }
+    frame[dst_c.min(src_ch - 1)]
+}
+
+#[inline]
 fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
     let t2 = t * t;
     let t3 = t2 * t;
@@ -912,4 +1337,61 @@ fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
         + (-y0 + y2) * t
         + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
         + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+}
+
+async fn wait_http_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heap_after_drop() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heap_after_drop() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fisher_yates_shuffle_visits_all_and_walks_history() {
+        let mut tracker = ShuffleTracker::new();
+        let len = 25;
+        tracker.rebuild(len, 7);
+        assert_eq!(tracker.order.len(), len);
+        assert_eq!(tracker.order[0], 7);
+        let mut seen = vec![false; len];
+        seen[7] = true;
+        let mut walked = vec![7];
+        while let Some(idx) = tracker.next_index(len, *walked.last().unwrap(), RepeatMode::Off) {
+            assert!(!seen[idx], "duplicate track {idx} in shuffle cycle");
+            seen[idx] = true;
+            walked.push(idx);
+        }
+        assert!(seen.iter().all(|&v| v), "every track must be visited once");
+        assert!(tracker.next_index(len, *walked.last().unwrap(), RepeatMode::Off).is_none());
+
+        // Walking backward traverses the exact visited shuffle history
+        for expected in walked[..len - 1].iter().rev() {
+            let prev = tracker.prev_index(len, 0, RepeatMode::Off).unwrap();
+            assert_eq!(prev, *expected);
+        }
+
+        // Repeat All wraps into a fresh permutation that never repeats the last track back-to-back
+        tracker.pos = len - 1;
+        let last_track = tracker.order[tracker.pos];
+        let wrapped = tracker.next_index(len, last_track, RepeatMode::All).unwrap();
+        assert_ne!(wrapped, last_track);
+    }
 }

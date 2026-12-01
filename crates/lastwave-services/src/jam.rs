@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -528,10 +528,14 @@ impl JamClient {
         u.set_path("/rooms");
         u.set_query(None);
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()?;
-        let json: Value = client.get(u.as_str()).send().await?.json().await?;
+        static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .pool_max_idle_per_host(2)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
+        let json: Value = HTTP_CLIENT.get(u.as_str()).send().await?.json().await?;
         let mut out = HashMap::new();
         if let Some(arr) = json.get("rooms").and_then(Value::as_array) {
             for r in arr {
@@ -1162,14 +1166,22 @@ async fn ws_connect(
     let _ = tcp.set_nodelay(true);
 
     let stream: Box<dyn AsyncReadWrite> = if use_tls {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        static TLS_CONFIG: OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
+            OnceLock::new();
+        let cfg = TLS_CONFIG
+            .get_or_init(|| {
+                let mut root_store = rustls::RootCertStore::empty();
+                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map(|b| Arc::new(b.with_root_certificates(root_store).with_no_client_auth()))
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|e| anyhow!("{e}"))?;
+        let connector = tokio_rustls::TlsConnector::from(cfg);
         let server_name = rustls_pki_types::ServerName::try_from(host.clone())?;
         let tls = connector.connect(server_name, tcp).await?;
         Box::new(tls)

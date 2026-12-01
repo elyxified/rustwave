@@ -124,18 +124,6 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         android_sdk_version: None,
     },
     PlayerClient {
-        name: "ANDROID_VR",
-        client_id: "28",
-        version: "1.65.10",
-        api_key: "AIzaSyD-p045F_WzU-vA_YgX20SCx4KAo",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        os_name: Some("Android"),
-        os_version: Some("12L"),
-        device_make: Some("Oculus"),
-        device_model: Some("Quest 3"),
-        android_sdk_version: Some(32),
-    },
-    PlayerClient {
         name: "IOS",
         client_id: "5",
         version: "21.26.4",
@@ -182,5 +170,18 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         device_make: None,
         device_model: None,
         android_sdk_version: None,
+    },
+    // Keep ANDROID_VR last using the shared valid mobile InnerTube API key (the previous 33-char key was truncated).
+    PlayerClient {
+        name: "ANDROID_VR",
+        client_id: "28",
+        version: "1.65.10",
+        api_key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        os_name: Some("Android"),
+        os_version: Some("12L"),
+        device_make: Some("Oculus"),
+        device_model: Some("Quest 3"),
+        android_sdk_version: Some(32),
     },
 ];
