@@ -245,6 +245,47 @@ impl AudioEngine {
         self.track_finished_flag.swap(false, Ordering::AcqRel)
     }
 
+    pub fn has_loaded_audio(&self) -> bool {
+        self.shared.lock().audio.is_some()
+    }
+
+    pub fn restore_paused_state(
+        &self,
+        queue: Vec<PlayableTrack>,
+        queue_index: usize,
+        position_ms: u64,
+        duration_ms: u64,
+    ) {
+        if queue.is_empty() {
+            return;
+        }
+        let idx = queue_index.min(queue.len() - 1);
+        let current = queue.get(idx).cloned();
+        let dur = duration_ms.max(current.as_ref().map(|t| t.duration_ms).unwrap_or(0));
+        {
+            let mut sh = self.shared.lock();
+            sh.is_playing = false;
+            sh.audio = None;
+            sh.cursor_frame = 0;
+        }
+        self.playing_flag.store(false, Ordering::Relaxed);
+        self.track_finished_flag.store(false, Ordering::Relaxed);
+        self.position_ms_atomic.store(position_ms.min(dur.max(position_ms)), Ordering::Relaxed);
+        self.duration_ms_atomic.store(dur, Ordering::Relaxed);
+        {
+            let mut snap = self.snapshot.lock();
+            snap.queue = queue;
+            snap.queue_index = idx;
+            snap.current = current;
+            snap.is_playing = false;
+            snap.is_loading = false;
+            snap.position_ms = position_ms;
+            snap.duration_ms = dur;
+            snap.last_error = None;
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+    }
+
     pub fn set_queue(&self, queue: Vec<PlayableTrack>, index: usize) {
         let mut snap = self.snapshot.lock();
         snap.queue = queue;

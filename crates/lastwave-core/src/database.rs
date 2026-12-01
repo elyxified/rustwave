@@ -93,17 +93,19 @@ impl AppDatabase {
         let dir = Self::default_data_dir();
         std::fs::create_dir_all(&dir)?;
         let db_path = dir.join("rustwave.db");
-        if !db_path.exists() {
-            if let Some(legacy_dir) = ProjectDirs::from("app", "lastwave", "LastWave")
-                .map(|d| d.data_local_dir().to_path_buf())
-            {
+        let new_prefs = dir.join("preferences.json");
+        if let Some(legacy_dir) = ProjectDirs::from("app", "lastwave", "LastWave")
+            .map(|d| d.data_local_dir().to_path_buf())
+        {
+            if !db_path.exists() {
                 let legacy_db = legacy_dir.join("lastwave.db");
                 if legacy_db.is_file() {
                     let _ = std::fs::copy(&legacy_db, &db_path);
                 }
+            }
+            if !new_prefs.exists() {
                 let legacy_prefs = legacy_dir.join("preferences.json");
-                let new_prefs = dir.join("preferences.json");
-                if legacy_prefs.is_file() && !new_prefs.exists() {
+                if legacy_prefs.is_file() {
                     let _ = std::fs::copy(&legacy_prefs, &new_prefs);
                 }
             }

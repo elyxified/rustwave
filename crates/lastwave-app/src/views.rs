@@ -19,6 +19,7 @@ use lastwave_services::{
     split_syllable_chars,
 };
 
+use crate::icons::{IconKind, icon_label, ui_icon};
 use crate::theme::{
     UiColors, ambient_stage_style, box_style, card_button_style, input_style, lerp_color,
     lyric_card_style, menu_style, nav_button_style, pick_list_style, pill_button_style,
@@ -27,6 +28,63 @@ use crate::theme::{
 use crate::{
     DetailView, LastWaveApp, Message, ResizeTarget, RightPanelKind, SearchFilter, format_ms,
 };
+
+fn pill_fg(c: UiColors, filled: bool) -> Color {
+    if filled {
+        if c.is_light {
+            Color::WHITE
+        } else {
+            Color::from_rgb(0.06, 0.06, 0.06)
+        }
+    } else {
+        c.text_primary
+    }
+}
+
+fn nav_fg(c: UiColors, active: bool) -> Color {
+    if active {
+        c.text_primary
+    } else {
+        c.text_secondary
+    }
+}
+
+fn close_icon_btn<'a>(c: UiColors, msg: Message) -> Element<'a, Message> {
+    button(ui_icon(IconKind::Close, 12.0, c.text_primary))
+        .padding([4, 8])
+        .on_press(msg)
+        .style(pill_button_style(c, false))
+        .into()
+}
+
+fn back_pill_btn<'a>(c: UiColors, msg: Message) -> Element<'a, Message> {
+    button(icon_label(IconKind::Back, "Back", 14.0, 13.0, c.text_primary))
+        .padding([6, 12])
+        .on_press(msg)
+        .style(pill_button_style(c, false))
+        .into()
+}
+
+fn nav_dest_icon(dest: NavDestination, has_liked: bool) -> IconKind {
+    match dest {
+        NavDestination::Home => IconKind::Home,
+        NavDestination::Search => IconKind::Search,
+        NavDestination::Stats => IconKind::Chart,
+        NavDestination::LikedSongs => {
+            if has_liked {
+                IconKind::HeartFilled
+            } else {
+                IconKind::HeartOutline
+            }
+        }
+        NavDestination::Podcasts => IconKind::Podcast,
+        NavDestination::Playlists => IconKind::QueueList,
+        NavDestination::Library => IconKind::Folder,
+        NavDestination::Jam => IconKind::Sparkles,
+        NavDestination::Settings => IconKind::Settings,
+        NavDestination::NowPlaying => IconKind::Disc,
+    }
+}
 
 struct WavyProgressCanvas {
     ratio: f32,
@@ -363,27 +421,35 @@ impl LastWaveApp {
     }
 
     fn view_top_bar(&self, c: UiColors) -> Element<'_, Message> {
-        let toggle_rail_btn = button(text("☰").size(15))
+        let toggle_rail_btn = button(ui_icon(IconKind::Menu, 16.0, c.text_secondary))
             .on_press(Message::ToggleRail)
             .padding([5, 10])
             .style(nav_button_style(c, false));
 
-        let back_btn = button(
-            text("‹")
-                .size(16)
-                .color(if self.nav_back.is_empty() { c.text_tertiary } else { c.text_primary }),
-        )
+        let back_btn = button(ui_icon(
+            IconKind::Back,
+            16.0,
+            if self.nav_back.is_empty() {
+                c.text_tertiary
+            } else {
+                c.text_primary
+            },
+        ))
         .on_press(Message::NavBack)
-        .padding([3, 9])
+        .padding([5, 9])
         .style(nav_button_style(c, false));
 
-        let fwd_btn = button(
-            text("›")
-                .size(16)
-                .color(if self.nav_forward.is_empty() { c.text_tertiary } else { c.text_primary }),
-        )
+        let fwd_btn = button(ui_icon(
+            IconKind::Forward,
+            16.0,
+            if self.nav_forward.is_empty() {
+                c.text_tertiary
+            } else {
+                c.text_primary
+            },
+        ))
         .on_press(Message::NavForward)
-        .padding([3, 9])
+        .padding([5, 9])
         .style(nav_button_style(c, false));
 
         let brand = row![
@@ -397,7 +463,7 @@ impl LastWaveApp {
 
         let cmd_btn = button(
             row![
-                text("🔍  Search or jump...").size(12).color(c.text_secondary),
+                icon_label(IconKind::Search, "Search or jump...", 14.0, 12.0, c.text_secondary),
                 horizontal_space(),
                 text("Ctrl+K").size(11).color(c.text_tertiary),
             ]
@@ -433,21 +499,35 @@ impl LastWaveApp {
             self.right_panel == RightPanelKind::FormatDetails,
         ));
 
-        let canvas_btn = button(text("◈ Canvas").size(11))
-            .on_press(Message::ToggleCanvas)
-            .padding([5, 9])
-            .style(pill_button_style(c, self.right_panel == RightPanelKind::Canvas));
+        let canvas_active = self.right_panel == RightPanelKind::Canvas;
+        let canvas_btn = button(icon_label(
+            IconKind::Sparkles,
+            "Canvas",
+            13.0,
+            11.0,
+            pill_fg(c, canvas_active),
+        ))
+        .on_press(Message::ToggleCanvas)
+        .padding([5, 9])
+        .style(pill_button_style(c, canvas_active));
 
         let jam_active = self.jam_snap.phase == JamPhase::Active;
-        let jam_label = if jam_active {
-            format!("● Jam ({})", self.jam_snap.people.len().max(1))
+        let jam_highlighted = self.nav == NavDestination::Jam || jam_active;
+        let jam_content: Element<'_, Message> = if jam_active {
+            icon_label(
+                IconKind::Dot,
+                format!("Jam ({})", self.jam_snap.people.len().max(1)),
+                9.0,
+                11.0,
+                pill_fg(c, jam_highlighted),
+            )
         } else {
-            "Jam".to_string()
+            text("Jam").size(11).into()
         };
-        let jam_btn = button(text(jam_label).size(11))
+        let jam_btn = button(jam_content)
             .on_press(Message::Navigate(NavDestination::Jam))
             .padding([5, 9])
-            .style(pill_button_style(c, self.nav == NavDestination::Jam || jam_active));
+            .style(pill_button_style(c, jam_highlighted));
 
         let next_theme = match self.prefs.lw_theme_variant {
             ThemeVariant::Graphite => ThemeVariant::Amoled,
@@ -471,10 +551,11 @@ impl LastWaveApp {
             self.prefs.lw_theme_variant == ThemeVariant::Noctalia,
         ));
 
-        let settings_btn = button(text("⚙").size(13))
+        let settings_active = self.nav == NavDestination::Settings;
+        let settings_btn = button(ui_icon(IconKind::Settings, 15.0, nav_fg(c, settings_active)))
             .on_press(Message::Navigate(NavDestination::Settings))
             .padding([5, 9])
-            .style(nav_button_style(c, self.nav == NavDestination::Settings));
+            .style(nav_button_style(c, settings_active));
 
         let bar = row![
             toggle_rail_btn,
@@ -516,15 +597,22 @@ impl LastWaveApp {
             );
             for &dest in *items {
                 let active = self.nav == dest && matches!(self.detail, DetailView::None);
-                let label = if dest == NavDestination::LikedSongs && !self.liked_tracks.is_empty() {
-                    format!("♥ {} ({})", dest.label(), self.liked_tracks.len())
-                } else if dest == NavDestination::LikedSongs {
-                    format!("♡ {}", dest.label())
+                let has_liked = !self.liked_tracks.is_empty();
+                let label = if dest == NavDestination::LikedSongs && has_liked {
+                    format!("{} ({})", dest.label(), self.liked_tracks.len())
                 } else {
                     dest.label().to_string()
                 };
+                let icon_color = if dest == NavDestination::LikedSongs && has_liked {
+                    c.accent
+                } else {
+                    nav_fg(c, active)
+                };
                 col = col.push(
-                    button(text(label).size(13))
+                    button(row![
+                        ui_icon(nav_dest_icon(dest, has_liked), 15.0, icon_color),
+                        text(label).size(13).color(nav_fg(c, active)),
+                    ].spacing(8).align_y(Alignment::Center))
                         .width(Length::Fill)
                         .padding([8, 12])
                         .on_press(Message::Navigate(dest))
@@ -539,7 +627,13 @@ impl LastWaveApp {
         for &dest in &NavDestination::RAIL_SYSTEM {
             let active = self.nav == dest && matches!(self.detail, DetailView::None);
             col = col.push(
-                button(text(dest.label()).size(13))
+                button(icon_label(
+                    nav_dest_icon(dest, false),
+                    dest.label(),
+                    15.0,
+                    13.0,
+                    nav_fg(c, active),
+                ))
                     .width(Length::Fill)
                     .padding([8, 12])
                     .on_press(Message::Navigate(dest))
@@ -561,10 +655,7 @@ impl LastWaveApp {
                 row![
                     text(msg.as_str()).size(12).color(c.text_primary),
                     horizontal_space(),
-                    button(text("×").size(12))
-                        .padding([2, 8])
-                        .on_press(Message::DismissBanner)
-                        .style(pill_button_style(c, false)),
+                    close_icon_btn(c, Message::DismissBanner),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -610,7 +701,11 @@ impl LastWaveApp {
             .style(move |_| box_style(c.surface_overlay, c.outline_soft, 6.0))
             .into()
         } else {
-            container(text("♪").size(size * 0.36).color(c.text_tertiary))
+            container(ui_icon(
+                IconKind::Lyrics,
+                (size * 0.36).max(16.0),
+                c.text_tertiary,
+            ))
                 .width(Length::Fixed(size))
                 .height(Length::Fixed(size))
                 .align_x(Alignment::Center)
@@ -669,11 +764,15 @@ impl LastWaveApp {
         .style(card_button_style(c));
 
         let liked = self.is_liked(&track);
-        let like_btn = button(
-            text(if liked { "♥" } else { "♡" })
-                .size(13)
-                .color(if liked { c.accent } else { c.text_tertiary }),
-        )
+        let like_btn = button(ui_icon(
+            if liked {
+                IconKind::HeartFilled
+            } else {
+                IconKind::HeartOutline
+            },
+            14.0,
+            if liked { c.accent } else { c.text_tertiary },
+        ))
         .padding([5, 8])
         .on_press(Message::ToggleLike(track.clone()))
         .style(nav_button_style(c, liked));
@@ -688,7 +787,7 @@ impl LastWaveApp {
             .on_press(Message::AddTrackToFirstPlaylist(track.clone()))
             .style(pill_button_style(c, false));
 
-        let menu_btn = button(text("⋯").size(13))
+        let menu_btn = button(ui_icon(IconKind::MoreDots, 15.0, c.text_primary))
             .padding([5, 9])
             .on_press(Message::OpenTrackMenu(track.clone(), queue.clone(), idx))
             .style(pill_button_style(c, false));
@@ -760,11 +859,15 @@ impl LastWaveApp {
         .style(card_button_style(c));
 
         let liked = self.is_liked(track);
-        let like_btn = button(
-            text(if liked { "♥" } else { "♡" })
-                .size(13)
-                .color(if liked { c.accent } else { c.text_tertiary }),
-        )
+        let like_btn = button(ui_icon(
+            if liked {
+                IconKind::HeartFilled
+            } else {
+                IconKind::HeartOutline
+            },
+            14.0,
+            if liked { c.accent } else { c.text_tertiary },
+        ))
         .padding([5, 8])
         .on_press(Message::ToggleLike(track.clone()))
         .style(nav_button_style(c, liked));
@@ -779,7 +882,7 @@ impl LastWaveApp {
             .on_press(Message::AddTrackToFirstPlaylist(track.clone()))
             .style(pill_button_style(c, false));
 
-        let menu_btn = button(text("⋯").size(13))
+        let menu_btn = button(ui_icon(IconKind::MoreDots, 15.0, c.text_primary))
             .padding([5, 9])
             .on_press(Message::OpenTrackMenu(track.clone(), queue.to_vec(), idx))
             .style(pill_button_style(c, false));
@@ -1022,12 +1125,7 @@ impl LastWaveApp {
         album: &'a lastwave_innertube::YouTubeAlbumResult,
     ) -> Element<'a, Message> {
         let mut col = Column::new().spacing(14);
-        col = col.push(
-            button(text("← Back").size(13))
-                .padding([6, 12])
-                .on_press(Message::BackFromDetail)
-                .style(pill_button_style(c, false)),
-        );
+        col = col.push(back_pill_btn(c, Message::BackFromDetail));
         col = col.push(
             row![
                 self.artwork_widget(c, &album.artwork_url, 140.0),
@@ -1055,12 +1153,7 @@ impl LastWaveApp {
         artist: &'a lastwave_innertube::YtArtistPage,
     ) -> Element<'a, Message> {
         let mut col = Column::new().spacing(14);
-        col = col.push(
-            button(text("← Back").size(13))
-                .padding([6, 12])
-                .on_press(Message::BackFromDetail)
-                .style(pill_button_style(c, false)),
-        );
+        col = col.push(back_pill_btn(c, Message::BackFromDetail));
         col = col.push(
             row![
                 self.artwork_widget(c, &artist.artwork_url, 120.0),
@@ -1082,12 +1175,7 @@ impl LastWaveApp {
         pl: &'a lastwave_innertube::YouTubePlaylistResult,
     ) -> Element<'a, Message> {
         let mut col = Column::new().spacing(14);
-        col = col.push(
-            button(text("← Back").size(13))
-                .padding([6, 12])
-                .on_press(Message::BackFromDetail)
-                .style(pill_button_style(c, false)),
-        );
+        col = col.push(back_pill_btn(c, Message::BackFromDetail));
         col = col.push(
             row![
                 self.artwork_widget(c, &pl.artwork_url, 130.0),
@@ -1111,12 +1199,7 @@ impl LastWaveApp {
 
     fn view_saved_playlist_detail(&self, c: UiColors, id: i64) -> Element<'_, Message> {
         let mut col = Column::new().spacing(14);
-        col = col.push(
-            button(text("← Back").size(13))
-                .padding([6, 12])
-                .on_press(Message::BackFromDetail)
-                .style(pill_button_style(c, false)),
-        );
+        col = col.push(back_pill_btn(c, Message::BackFromDetail));
         if let Some(pl) = self.playlists.iter().find(|p| p.id == id) {
             col = col.push(text(&pl.title).size(24).color(c.text_primary));
             col = col.push(
@@ -1362,7 +1445,7 @@ impl LastWaveApp {
                     row![
                         column![
                             text("Want private Spotify playlists & Liked Songs?").size(13).color(c.text_primary),
-                            text("Connect your Spotify web sp_dc cookie in Settings → Integrations.")
+                            text("Connect your Spotify web sp_dc cookie in Settings -> Integrations.")
                                 .size(11)
                                 .color(c.text_secondary),
                         ]
@@ -1408,7 +1491,12 @@ impl LastWaveApp {
                             ]
                             .spacing(3),
                             horizontal_space(),
-                            text("Open →").size(12).color(c.text_tertiary),
+                            row![
+                                text("Open").size(12).color(c.text_tertiary),
+                                ui_icon(IconKind::Forward, 13.0, c.text_tertiary),
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
                         ]
                         .align_y(Alignment::Center),
                     )
@@ -1504,13 +1592,13 @@ impl LastWaveApp {
         .align_y(Alignment::Center);
         if active {
             header_row = header_row.push(
-                container(text("●  LIVE SYNC").size(10).color(c.success))
+                container(icon_label(IconKind::Dot, "LIVE SYNC", 9.0, 10.0, c.success))
                     .padding([4, 9])
                     .style(move |_| box_style(c.surface_raised, c.success, 6.0)),
             );
         } else if busy {
             header_row = header_row.push(
-                container(text("CONNECTING…").size(10).color(c.warn))
+                container(text("CONNECTING...").size(10).color(c.warn))
                     .padding([4, 9])
                     .style(move |_| box_style(c.surface_raised, c.warn, 6.0)),
             );
@@ -1597,7 +1685,7 @@ impl LastWaveApp {
                             ]
                             .spacing(2)
                             .width(Length::Fill),
-                            button(text(if busy { "…" } else { "Join Station" }).size(12))
+                            button(text(if busy { "..." } else { "Join Station" }).size(12))
                                 .padding([7, 14])
                                 .on_press(Message::JamJoinRoom(st.code.to_string()))
                                 .style(pill_button_style(c, true)),
@@ -1624,29 +1712,43 @@ impl LastWaveApp {
                     text("Create a synced room and share the code with friends.")
                         .size(11)
                         .color(c.text_tertiary),
-                    button(
-                        text(if self.jam_collaborative {
-                            "☑  Everyone controls playback (Collaborative)"
+                    button(icon_label(
+                        if self.jam_collaborative {
+                            IconKind::CheckOn
                         } else {
-                            "☐  Only host controls playback"
-                        })
-                        .size(12),
-                    )
+                            IconKind::CheckOff
+                        },
+                        if self.jam_collaborative {
+                            "Everyone controls playback (Collaborative)"
+                        } else {
+                            "Only host controls playback"
+                        },
+                        15.0,
+                        12.0,
+                        nav_fg(c, self.jam_collaborative),
+                    ))
                     .padding([6, 10])
                     .on_press(Message::JamToggleCollaborative)
                     .style(nav_button_style(c, self.jam_collaborative)),
-                    button(
-                        text(if self.jam_allow_browser {
-                            "☑  Allow browser guests"
+                    button(icon_label(
+                        if self.jam_allow_browser {
+                            IconKind::CheckOn
                         } else {
-                            "☐  App clients only"
-                        })
-                        .size(12),
-                    )
+                            IconKind::CheckOff
+                        },
+                        if self.jam_allow_browser {
+                            "Allow browser guests"
+                        } else {
+                            "App clients only"
+                        },
+                        15.0,
+                        12.0,
+                        nav_fg(c, self.jam_allow_browser),
+                    ))
                     .padding([6, 10])
                     .on_press(Message::JamToggleAllowBrowser)
                     .style(nav_button_style(c, self.jam_allow_browser)),
-                    button(text(if busy { "Connecting…" } else { "Create Room" }).size(13))
+                    button(text(if busy { "Connecting..." } else { "Create Room" }).size(13))
                         .padding([9, 16])
                         .on_press(Message::JamCreateRoom)
                         .style(pill_button_style(c, true)),
@@ -1669,7 +1771,7 @@ impl LastWaveApp {
                         .padding(10)
                         .style(input_style(c))
                         .width(Length::Fill),
-                    button(text(if busy { "Connecting…" } else { "Join Room" }).size(13))
+                    button(text(if busy { "Connecting..." } else { "Join Room" }).size(13))
                         .padding([9, 16])
                         .on_press(Message::JamJoinRoom(String::new()))
                         .style(pill_button_style(c, false)),
@@ -1947,11 +2049,13 @@ impl LastWaveApp {
                 );
                 if let Some(rep) = &msg.reply_to {
                     msg_col = msg_col.push(
-                        container(
-                            text(format!("↪ {}: {}", rep.user_name, rep.text))
-                                .size(11)
-                                .color(c.text_tertiary),
-                        )
+                        container(icon_label(
+                            IconKind::Forward,
+                            format!("{}: {}", rep.user_name, rep.text),
+                            11.0,
+                            11.0,
+                            c.text_tertiary,
+                        ))
                         .padding([3, 7])
                         .style(move |_| box_style(c.surface, c.outline_soft, 5.0)),
                     );
@@ -1989,8 +2093,8 @@ impl LastWaveApp {
                             .size(11)
                             .color(c.text_secondary)
                             .width(Length::Fill),
-                        button(text("×").size(11))
-                            .padding([2, 7])
+                        button(ui_icon(IconKind::Close, 11.0, c.text_primary))
+                            .padding([3, 7])
                             .on_press(Message::JamSetReply(None))
                             .style(pill_button_style(c, false)),
                     ]
@@ -2036,8 +2140,8 @@ impl LastWaveApp {
                 container(
                     row![
                         text(&jam.notice).size(12).color(c.warn).width(Length::Fill),
-                        button(text("×").size(11))
-                            .padding([2, 7])
+                        button(ui_icon(IconKind::Close, 11.0, c.text_primary))
+                            .padding([3, 7])
                             .on_press(Message::JamClearNotice)
                             .style(pill_button_style(c, false)),
                     ]
@@ -2066,7 +2170,7 @@ impl LastWaveApp {
         let header_card = container(
             row![
                 container(
-                    text("♥").size(34).color(Color::WHITE),
+                    ui_icon(IconKind::HeartFilled, 34.0, Color::WHITE),
                 )
                 .width(Length::Fixed(76.0))
                 .height(Length::Fixed(76.0))
@@ -2084,7 +2188,13 @@ impl LastWaveApp {
                 .width(Length::Fill),
                 if let Some(first) = self.liked_tracks.first() {
                     row![
-                        button(text("▶  Play All").size(13))
+                        button(icon_label(
+                            IconKind::Play,
+                            "Play All",
+                            14.0,
+                            13.0,
+                            pill_fg(c, true),
+                        ))
                             .padding([10, 18])
                             .style(pill_button_style(c, true))
                             .on_press(Message::PlayTrack(
@@ -2110,7 +2220,7 @@ impl LastWaveApp {
                 container(
                     column![
                         text("No liked songs yet").size(16).color(c.text_primary),
-                        text("Click the ♡ heart on any song, in the player dock, or in the right-click menu to save tracks here.")
+                        text("Click the heart icon on any song, in the player dock, or in the right-click menu to save tracks here.")
                             .size(13)
                             .color(c.text_secondary),
                     ]
@@ -2164,7 +2274,7 @@ impl LastWaveApp {
         };
 
         let header_bar = row![
-            button(text("‹  Back").size(12))
+            button(icon_label(IconKind::Back, "Back", 13.0, 12.0, c.text_primary))
                 .padding([5, 11])
                 .on_press(Message::NavBack)
                 .style(pill_button_style(c, false)),
@@ -2218,12 +2328,16 @@ impl LastWaveApp {
             art_card,
             row![
                 meta_left,
-                button(
-                    text(if liked { "♥" } else { "♡" })
-                        .size(22)
-                        .color(if liked { c.accent } else { c.text_secondary }),
-                )
-                .padding([6, 11])
+                button(ui_icon(
+                    if liked {
+                        IconKind::HeartFilled
+                    } else {
+                        IconKind::HeartOutline
+                    },
+                    22.0,
+                    if liked { c.accent } else { c.text_secondary },
+                ))
+                .padding([8, 11])
                 .on_press(Message::ToggleLike(track.clone()))
                 .style(nav_button_style(c, liked)),
             ]
@@ -2368,7 +2482,13 @@ impl LastWaveApp {
 
         if is_synced && !self.lyrics_auto_follow {
             hdr = hdr.push(
-                button(text("↻  Resync").size(11))
+                button(icon_label(
+                    IconKind::Refresh,
+                    "Resync",
+                    13.0,
+                    11.0,
+                    pill_fg(c, true),
+                ))
                     .padding([5, 12])
                     .on_press(Message::ResyncLyrics)
                     .style(pill_button_style(c, true)),
@@ -2401,7 +2521,7 @@ impl LastWaveApp {
             if lyr.is_instrumental {
                 container(
                     column![
-                        text("♫  Instrumental").size(26).color(c.text_primary),
+                        icon_label(IconKind::Lyrics, "Instrumental", 26.0, 26.0, c.text_primary),
                         text("Pure instrumental break — enjoy the mix")
                             .size(13)
                             .color(c.text_tertiary),
@@ -2451,10 +2571,18 @@ impl LastWaveApp {
                         let is_break = flat_idx > 0 && (line.time_ms - prev_end_ms) > 4500;
                         if is_break {
                             col = col.push(
-                                container(text("●   ●   ●").size(12).color(c.accent))
-                                    .padding([6, 0])
-                                    .width(Length::Fill)
-                                    .align_x(Alignment::Center),
+                                container(
+                                    row![
+                                        ui_icon(IconKind::Dot, 10.0, c.accent),
+                                        ui_icon(IconKind::Dot, 10.0, c.accent),
+                                        ui_icon(IconKind::Dot, 10.0, c.accent),
+                                    ]
+                                    .spacing(8)
+                                    .align_y(Alignment::Center),
+                                )
+                                .padding([6, 0])
+                                .width(Length::Fill)
+                                .align_x(Alignment::Center),
                             );
                         }
 
@@ -2637,7 +2765,7 @@ impl LastWaveApp {
         };
 
         let footer_hint = if !self.lyrics_auto_follow && is_synced {
-            "Browsing full lyrics — drag/scroll freely or click ↻ Resync to lock center"
+            "Browsing full lyrics — drag/scroll freely or click Resync to lock center"
         } else {
             "Drag or scroll to browse full lyrics · Click any line to jump"
         };
@@ -2746,10 +2874,7 @@ impl LastWaveApp {
             row![
                 text("Song Format & Signal Path").size(16).color(c.text_primary),
                 horizontal_space(),
-                button(text("×").size(13))
-                    .padding([3, 9])
-                    .on_press(Message::ToggleFormatDetails)
-                    .style(pill_button_style(c, false)),
+                close_icon_btn(c, Message::ToggleFormatDetails),
             ]
             .align_y(Alignment::Center),
             container(
@@ -2840,10 +2965,7 @@ impl LastWaveApp {
             row![
                 text("Audio Canvas").size(16).color(c.text_primary),
                 horizontal_space(),
-                button(text("×").size(13))
-                    .padding([3, 9])
-                    .on_press(Message::ToggleCanvas)
-                    .style(pill_button_style(c, false)),
+                close_icon_btn(c, Message::ToggleCanvas),
             ]
             .align_y(Alignment::Center),
         );
@@ -2933,10 +3055,7 @@ impl LastWaveApp {
                 .padding([4, 10])
                 .on_press(Message::ToggleEqEnabled)
                 .style(pill_button_style(c, self.prefs.lw_eq_enabled)),
-                button(text("×").size(12))
-                    .padding([4, 8])
-                    .on_press(Message::ToggleEqualizer)
-                    .style(pill_button_style(c, false)),
+                close_icon_btn(c, Message::ToggleEqualizer),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -3031,10 +3150,7 @@ impl LastWaveApp {
                     .padding([4, 10])
                     .on_press(Message::ClearQueue)
                     .style(pill_button_style(c, false)),
-                button(text("×").size(12))
-                    .padding([4, 8])
-                    .on_press(Message::ToggleQueue)
-                    .style(pill_button_style(c, false)),
+                close_icon_btn(c, Message::ToggleQueue),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -3057,7 +3173,7 @@ impl LastWaveApp {
                     .padding([6, 8])
                     .on_press(Message::JumpQueue(idx))
                     .style(nav_button_style(c, active)),
-                    button(text("×").size(12))
+                    button(ui_icon(IconKind::Close, 12.0, c.text_primary))
                         .padding([6, 8])
                         .on_press(Message::RemoveQueue(idx))
                         .style(pill_button_style(c, false)),
@@ -3113,10 +3229,7 @@ impl LastWaveApp {
                     .padding([4, 10])
                     .on_press(Message::RetryLyricsAnotherSource)
                     .style(pill_button_style(c, false)),
-                button(text("×").size(12))
-                    .padding([4, 8])
-                    .on_press(Message::ToggleLyrics)
-                    .style(pill_button_style(c, false)),
+                close_icon_btn(c, Message::ToggleLyrics),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -3254,16 +3367,20 @@ impl LastWaveApp {
                 .padding(4)
                 .on_press(toggle_np_msg)
                 .style(nav_button_style(c, self.nav == NavDestination::NowPlaying)),
-                button(
-                    text(if liked { "♥" } else { "♡" })
-                        .size(14)
-                        .color(if liked { c.accent } else { c.text_secondary }),
-                )
+                button(ui_icon(
+                    if liked {
+                        IconKind::HeartFilled
+                    } else {
+                        IconKind::HeartOutline
+                    },
+                    15.0,
+                    if liked { c.accent } else { c.text_secondary },
+                ))
                 .padding([5, 8])
                 .on_press(Message::ToggleLike(track.clone()))
                 .style(nav_button_style(c, liked)),
-                button(text("⋯").size(14).color(c.text_secondary))
-                    .padding([4, 8])
+                button(ui_icon(IconKind::MoreDots, 15.0, c.text_secondary))
+                    .padding([5, 8])
                     .on_press(Message::OpenTrackMenu(
                         track.clone(),
                         q,
@@ -3288,22 +3405,20 @@ impl LastWaveApp {
             .min(dur);
         let ratio = (pos / dur).clamp(0.0, 1.0);
 
+        let play_fg = if c.is_light {
+            Color::WHITE
+        } else {
+            Color::from_rgb(0.06, 0.06, 0.06)
+        };
+        let play_icon = if self.snap.is_loading {
+            IconKind::MoreDots
+        } else if self.snap.is_playing {
+            IconKind::Pause
+        } else {
+            IconKind::Play
+        };
         let play_circle = button(
-            container(
-                text(if self.snap.is_loading {
-                    "…"
-                } else if self.snap.is_playing {
-                    "⏸"
-                } else {
-                    "▶"
-                })
-                .size(15)
-                .color(if c.is_light {
-                    Color::WHITE
-                } else {
-                    Color::from_rgb(0.06, 0.06, 0.06)
-                }),
-            )
+            container(ui_icon(play_icon, 16.0, play_fg))
             .width(Length::Fixed(34.0))
             .height(Length::Fixed(34.0))
             .align_x(Alignment::Center)
@@ -3332,31 +3447,36 @@ impl LastWaveApp {
             }
         });
 
+        let repeat_active = self.snap.repeat_mode != RepeatMode::Off;
+        let repeat_fg = pill_fg(c, repeat_active);
+        let repeat_content: Element<'_, Message> = match self.snap.repeat_mode {
+            RepeatMode::Off => ui_icon(IconKind::Repeat, 14.0, repeat_fg),
+            RepeatMode::All => icon_label(IconKind::Repeat, "All", 14.0, 11.0, repeat_fg),
+            RepeatMode::One => icon_label(IconKind::RepeatOne, "1", 14.0, 11.0, repeat_fg),
+        };
+
         let transport = row![
-            button(text("🔀").size(12))
-                .padding([5, 8])
+            button(ui_icon(
+                IconKind::Shuffle,
+                14.0,
+                pill_fg(c, self.snap.shuffle_enabled),
+            ))
+                .padding([6, 8])
                 .on_press(Message::ToggleShuffle)
                 .style(pill_button_style(c, self.snap.shuffle_enabled)),
-            button(text("⏮").size(14))
-                .padding([5, 10])
+            button(ui_icon(IconKind::SkipPrev, 15.0, c.text_primary))
+                .padding([6, 10])
                 .on_press(Message::PrevTrack)
                 .style(pill_button_style(c, false)),
             play_circle,
-            button(text("⏭").size(14))
-                .padding([5, 10])
+            button(ui_icon(IconKind::SkipNext, 15.0, c.text_primary))
+                .padding([6, 10])
                 .on_press(Message::NextTrack)
                 .style(pill_button_style(c, false)),
-            button(
-                text(match self.snap.repeat_mode {
-                    RepeatMode::Off => "🔁",
-                    RepeatMode::All => "🔁 All",
-                    RepeatMode::One => "🔂 1",
-                })
-                .size(12),
-            )
-            .padding([5, 8])
-            .on_press(Message::CycleRepeat)
-            .style(pill_button_style(c, self.snap.repeat_mode != RepeatMode::Off)),
+            button(repeat_content)
+                .padding([6, 8])
+                .on_press(Message::CycleRepeat)
+                .style(pill_button_style(c, repeat_active)),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -3395,12 +3515,26 @@ impl LastWaveApp {
             .align_x(Alignment::Center)
             .width(Length::FillPortion(2));
 
-        let mute_icon = if self.snap.volume <= 0.01 {
-            "🔇"
+        let mute_kind = if self.snap.volume <= 0.01 {
+            IconKind::VolumeMute
         } else if self.snap.volume < 0.5 {
-            "🔉"
+            IconKind::VolumeLow
         } else {
-            "🔊"
+            IconKind::VolumeHigh
+        };
+        let dock_canvas_active = self.right_panel == RightPanelKind::Canvas;
+        let dock_jam_active = self.jam_snap.phase == JamPhase::Active;
+        let dock_jam_highlighted = self.nav == NavDestination::Jam || dock_jam_active;
+        let dock_jam_content: Element<'_, Message> = if dock_jam_active {
+            icon_label(
+                IconKind::Dot,
+                "Jam",
+                8.0,
+                10.0,
+                pill_fg(c, dock_jam_highlighted),
+            )
+        } else {
+            text("Jam").size(10).into()
         };
 
         let right = row![
@@ -3411,25 +3545,18 @@ impl LastWaveApp {
                     c,
                     self.right_panel == RightPanelKind::FormatDetails,
                 )),
-            button(text("◈").size(12))
-                .padding([5, 8])
+            button(ui_icon(
+                IconKind::Sparkles,
+                13.0,
+                pill_fg(c, dock_canvas_active),
+            ))
+                .padding([6, 8])
                 .on_press(Message::ToggleCanvas)
-                .style(pill_button_style(
-                    c,
-                    self.right_panel == RightPanelKind::Canvas,
-                )),
-            button(text(if self.jam_snap.phase == JamPhase::Active {
-                "● Jam"
-            } else {
-                "Jam"
-            })
-            .size(10))
+                .style(pill_button_style(c, dock_canvas_active)),
+            button(dock_jam_content)
             .padding([5, 8])
             .on_press(Message::Navigate(NavDestination::Jam))
-            .style(pill_button_style(
-                c,
-                self.nav == NavDestination::Jam || self.jam_snap.phase == JamPhase::Active,
-            )),
+            .style(pill_button_style(c, dock_jam_highlighted)),
             button(text("Queue").size(10))
                 .padding([5, 8])
                 .on_press(Message::ToggleQueue)
@@ -3451,16 +3578,20 @@ impl LastWaveApp {
                     c,
                     self.right_panel == RightPanelKind::Lyrics,
                 )),
-            button(text(mute_icon).size(12))
-                .padding([4, 6])
+            button(ui_icon(mute_kind, 15.0, c.text_secondary))
+                .padding([5, 6])
                 .on_press(Message::ToggleMute)
                 .style(nav_button_style(c, false)),
             slider(0.0..=1.0, self.snap.volume, Message::VolumeChanged)
                 .step(0.01_f32)
                 .style(slider_style(c))
                 .width(Length::Fixed(78.0)),
-            button(text("⤢").size(12))
-                .padding([5, 7])
+            button(ui_icon(
+                IconKind::Expand,
+                14.0,
+                nav_fg(c, self.nav == NavDestination::NowPlaying),
+            ))
+                .padding([6, 7])
                 .on_press(if self.nav == NavDestination::NowPlaying {
                     Message::NavBack
                 } else {
@@ -3561,8 +3692,16 @@ impl LastWaveApp {
         let track = &menu.track;
         let mut items = Column::new().spacing(3);
 
-        let menu_item = |label: String, msg: Message| {
-            button(text(label).size(13))
+        let menu_item = |icon: Option<(IconKind, f32, Color)>, label: String, msg: Message| {
+            let content: Element<'_, Message> = if let Some((kind, sz, col)) = icon {
+                row![ui_icon(kind, sz, col), text(label).size(13)]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+            } else {
+                text(label).size(13).into()
+            };
+            button(content)
                 .width(Length::Fill)
                 .padding([7, 12])
                 .on_press(msg)
@@ -3570,22 +3709,35 @@ impl LastWaveApp {
         };
 
         items = items.push(menu_item(
-            "▶  Play Now".into(),
+            Some((IconKind::Play, 13.0, c.text_primary)),
+            "Play Now".into(),
             Message::PlayTrack(track.clone(), menu.queue.clone(), menu.index),
         ));
         items = items.push(menu_item(
-            "⏭  Play Next".into(),
+            Some((IconKind::SkipNext, 13.0, c.text_secondary)),
+            "Play Next".into(),
             Message::PlayNext(track.clone()),
         ));
         items = items.push(menu_item(
-            "+  Add to Queue".into(),
+            Some((IconKind::QueueList, 13.0, c.text_secondary)),
+            "Add to Queue".into(),
             Message::QueueTrack(track.clone()),
         ));
+        let is_liked_item = self.is_liked(track);
         items = items.push(menu_item(
-            if self.is_liked(track) {
-                "♥  Remove from Liked Songs".into()
+            Some((
+                if is_liked_item {
+                    IconKind::HeartFilled
+                } else {
+                    IconKind::HeartOutline
+                },
+                13.0,
+                if is_liked_item { c.accent } else { c.text_secondary },
+            )),
+            if is_liked_item {
+                "Remove from Liked Songs".into()
             } else {
-                "♡  Save to Liked Songs".into()
+                "Save to Liked Songs".into()
             },
             Message::ToggleLike(track.clone()),
         ));
@@ -3595,24 +3747,31 @@ impl LastWaveApp {
                 .style(move |_| box_style(c.outline_soft, Color::TRANSPARENT, 0.0)),
         );
         items = items.push(menu_item(
-            if menu.playlist_sublist_open {
-                "▾  Add to Playlist".into()
-            } else {
-                "▸  Add to Playlist".into()
-            },
+            Some((
+                if menu.playlist_sublist_open {
+                    IconKind::ChevronDown
+                } else {
+                    IconKind::ChevronRight
+                },
+                13.0,
+                c.text_secondary,
+            )),
+            "Add to Playlist".into(),
             Message::ToggleContextPlaylistSublist,
         ));
 
         if menu.playlist_sublist_open {
             if self.playlists.is_empty() {
                 items = items.push(menu_item(
+                    None,
                     "   + New Liked & Saved".into(),
                     Message::AddTrackToFirstPlaylist(track.clone()),
                 ));
             } else {
                 for pl in self.playlists.iter().take(6) {
                     items = items.push(menu_item(
-                        format!("   • {}", pl.title),
+                        Some((IconKind::Dot, 8.0, c.text_tertiary)),
+                        pl.title.clone(),
                         Message::AddTrackToPlaylist(pl.id, track.clone()),
                     ));
                 }
@@ -3621,16 +3780,19 @@ impl LastWaveApp {
 
         if !track.video_id.is_empty() {
             items = items.push(menu_item(
-                "↓  Download Track".into(),
+                Some((IconKind::Download, 13.0, c.text_secondary)),
+                "Download Track".into(),
                 Message::DownloadTrack(track.clone()),
             ));
         }
         items = items.push(menu_item(
-            "◎  Go to Album".into(),
+            Some((IconKind::Disc, 13.0, c.text_secondary)),
+            "Go to Album".into(),
             Message::GoToAlbumOfTrack(track.clone()),
         ));
         items = items.push(menu_item(
-            "♫  Go to Artist".into(),
+            Some((IconKind::Lyrics, 13.0, c.text_secondary)),
+            "Go to Artist".into(),
             Message::GoToArtistOfTrack(track.clone()),
         ));
         items = items.push(
@@ -3639,7 +3801,8 @@ impl LastWaveApp {
                 .style(move |_| box_style(c.outline_soft, Color::TRANSPARENT, 0.0)),
         );
         items = items.push(menu_item(
-            "✕  Don't Recommend".into(),
+            Some((IconKind::Close, 13.0, c.text_secondary)),
+            "Don't Recommend".into(),
             Message::ExcludeTrack(track.clone()),
         ));
 

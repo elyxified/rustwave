@@ -92,6 +92,11 @@ pub struct Prefs {
     pub lw_now_playing_split: f32,
     pub lw_settings_sidebar_width: f32,
 
+    pub lw_window_width: f32,
+    pub lw_window_height: f32,
+    pub lw_window_x: Option<f32>,
+    pub lw_window_y: Option<f32>,
+
     pub lw_discord_rpc_enabled: bool,
     pub lw_mpris_enabled: bool,
     pub lw_scrobbling_enabled: bool,
@@ -156,6 +161,10 @@ impl Default for Prefs {
             lw_right_panel_width: 360.0,
             lw_now_playing_split: 0.44,
             lw_settings_sidebar_width: 215.0,
+            lw_window_width: 1320.0,
+            lw_window_height: 840.0,
+            lw_window_x: None,
+            lw_window_y: None,
             lw_discord_rpc_enabled: true,
             lw_mpris_enabled: true,
             lw_scrobbling_enabled: true,

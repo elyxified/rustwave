@@ -10,6 +10,7 @@ use lastwave_core::{
 };
 use lastwave_services::LyricsProviderId;
 
+use crate::icons::{IconKind, icon_label, ui_icon};
 use crate::theme::{
     UiColors, box_style, color_from_hex, input_style, menu_style, nav_button_style,
     pick_list_style, pill_button_style, resize_handle_style, scrollable_style, slider_style,
@@ -90,9 +91,11 @@ impl LastWaveApp {
             cat_col = cat_col.push(
                 button(
                     row![
-                        text(Self::settings_section_icon(sec))
-                            .size(13)
-                            .color(if active { c.accent } else { c.text_tertiary }),
+                        ui_icon(
+                            Self::settings_section_icon(sec),
+                            15.0,
+                            if active { c.accent } else { c.text_tertiary },
+                        ),
                         text(sec.label())
                             .size(13)
                             .color(if active { c.text_primary } else { c.text_secondary }),
@@ -153,20 +156,20 @@ impl LastWaveApp {
         .into()
     }
 
-    fn settings_section_icon(sec: SettingsSection) -> &'static str {
+    fn settings_section_icon(sec: SettingsSection) -> IconKind {
         match sec {
-            SettingsSection::General => "⚙",
-            SettingsSection::Playback => "▷",
-            SettingsSection::Audio => "◈",
-            SettingsSection::Downloads => "↓",
-            SettingsSection::Library => "▤",
-            SettingsSection::Lyrics => "♬",
-            SettingsSection::Appearance => "◐",
-            SettingsSection::LastFm => "♥",
-            SettingsSection::Integrations => "⊶",
-            SettingsSection::Sources => "☁",
-            SettingsSection::Experimental => "⚗",
-            SettingsSection::About => "ⓘ",
+            SettingsSection::General => IconKind::Settings,
+            SettingsSection::Playback => IconKind::Play,
+            SettingsSection::Audio => IconKind::Sliders,
+            SettingsSection::Downloads => IconKind::Download,
+            SettingsSection::Library => IconKind::Folder,
+            SettingsSection::Lyrics => IconKind::Lyrics,
+            SettingsSection::Appearance => IconKind::Palette,
+            SettingsSection::LastFm => IconKind::HeartFilled,
+            SettingsSection::Integrations => IconKind::Plug,
+            SettingsSection::Sources => IconKind::Cloud,
+            SettingsSection::Experimental => IconKind::Flask,
+            SettingsSection::About => IconKind::Info,
         }
     }
 
@@ -579,7 +582,13 @@ impl LastWaveApp {
                     );
                 } else {
                     for f in &self.local_folders {
-                        folder_col = folder_col.push(text(format!("📁 {f}")).size(12).color(c.text_secondary));
+                        folder_col = folder_col.push(icon_label(
+                            IconKind::Folder,
+                            f,
+                            14.0,
+                            12.0,
+                            c.text_secondary,
+                        ));
                     }
                 }
                 col = col.push(setting_card(
@@ -809,7 +818,13 @@ impl LastWaveApp {
                                 row![
                                     text("Noctalia Theme Source").size(12).color(c.text_primary),
                                     horizontal_space(),
-                                    button(text("↻  Reload Colors").size(11))
+                                    button(icon_label(
+                                        IconKind::Refresh,
+                                        "Reload Colors",
+                                        13.0,
+                                        11.0,
+                                        c.text_primary,
+                                    ))
                                         .padding([5, 10])
                                         .style(pill_button_style(c, false))
                                         .on_press(Message::ReloadNoctaliaTheme),

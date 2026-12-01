@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iced::widget::image as iced_image;
 use iced::widget::scrollable;
 use iced::{Point, Size, Subscription, Task};
+use serde::{Deserialize, Serialize};
 
 use lastwave_audio::{
     AudioEngine, DacDevice, EQ_MAX_GAIN_DB, EqualizerPresets, PlaybackSnapshot,
@@ -31,6 +32,7 @@ use lastwave_services::mpris::MprisCommand;
 
 use crate::theme::UiColors;
 
+mod icons;
 mod settings_view;
 mod theme;
 mod views;
@@ -116,6 +118,21 @@ fn has_hardware_vulkan_icd() -> bool {
 }
 
 fn launch_app() -> iced::Result {
+    let saved_prefs = Prefs::load_default();
+    let init_w = saved_prefs.lw_window_width.clamp(920.0, 7680.0);
+    let init_h = saved_prefs.lw_window_height.clamp(620.0, 4320.0);
+    let init_pos = match (saved_prefs.lw_window_x, saved_prefs.lw_window_y) {
+        (Some(x), Some(y))
+            if x.is_finite()
+                && y.is_finite()
+                && (-4000.0..=12000.0).contains(&x)
+                && (-4000.0..=12000.0).contains(&y) =>
+        {
+            iced::window::Position::Specific(Point::new(x, y))
+        }
+        _ => iced::window::Position::Default,
+    };
+
     let icon = iced::window::icon::from_file_data(APP_ICON_PNG, None).ok();
     #[cfg(target_os = "linux")]
     let platform_specific = iced::window::settings::PlatformSpecific {
@@ -131,9 +148,11 @@ fn launch_app() -> iced::Result {
         .theme(LastWaveApp::theme)
         .scale_factor(LastWaveApp::scale_factor)
         .window(iced::window::Settings {
-            size: Size::new(1320.0, 840.0),
+            size: Size::new(init_w, init_h),
+            position: init_pos,
             min_size: Some(Size::new(920.0, 620.0)),
             icon,
+            exit_on_close_request: false,
             platform_specific,
             ..Default::default()
         })
@@ -198,7 +217,7 @@ pub(crate) enum DetailView {
     SavedPlaylist(i64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RightPanelKind {
     None,
     Queue,
@@ -206,6 +225,34 @@ pub(crate) enum RightPanelKind {
     Lyrics,
     FormatDetails,
     Canvas,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedSessionState {
+    nav: NavDestination,
+    right_panel: RightPanelKind,
+    settings_section: SettingsSection,
+    rail_expanded: bool,
+    queue: Vec<PlayableTrack>,
+    queue_index: usize,
+    position_ms: u64,
+    duration_ms: u64,
+}
+
+impl Default for PersistedSessionState {
+    fn default() -> Self {
+        Self {
+            nav: NavDestination::Home,
+            right_panel: RightPanelKind::None,
+            settings_section: SettingsSection::General,
+            rail_expanded: true,
+            queue: Vec::new(),
+            queue_index: 0,
+            position_ms: 0,
+            duration_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,7 +283,9 @@ pub(crate) enum Message {
     Tick,
     MprisPoll,
     CursorMoved(Point),
+    WindowMoved(Point),
     WindowResized(Size),
+    CloseRequested,
     StartResize(ResizeTarget),
     EndResize,
     LyricsPointerPressed,
@@ -421,6 +470,9 @@ pub(crate) struct LastWaveApp {
     pub right_panel: RightPanelKind,
     pub resizing: Option<ResizeTarget>,
     pub window_size: Size,
+    pub window_pos: Option<Point>,
+    pub window_geom_dirty_at: Option<Instant>,
+    pub last_session_saved_at: Instant,
     pub command_palette_open: bool,
     pub command_query: String,
 
@@ -522,6 +574,7 @@ pub(crate) struct LastWaveApp {
     pub jam_live_playing: bool,
     pub jam_last_enforce_ms: u64,
     pub pending_jam_seek_ms: Option<(String, u64, bool)>,
+    pub pending_resume_ms: Option<(String, u64)>,
     pub noctalia_load: Option<NoctaliaLoad>,
     pub noctalia_last_check: Instant,
     pub status_banner: Option<String>,
@@ -595,9 +648,53 @@ impl LastWaveApp {
             .pool_max_idle_per_host(6)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let audio_meta_version = audio.meta_version();
+        let mut persisted_session = db
+            .load_playback_session()
+            .and_then(|raw| serde_json::from_str::<PersistedSessionState>(&raw).ok())
+            .unwrap_or_default();
+
+        if !persisted_session.queue.is_empty() {
+            audio.restore_paused_state(
+                persisted_session.queue,
+                persisted_session.queue_index,
+                persisted_session.position_ms,
+                persisted_session.duration_ms,
+            );
+        }
 
         let snap = audio.snapshot();
+        let pending_resume_ms = snap.current.as_ref().and_then(|track| {
+            if snap.position_ms > 800 {
+                Some((track.queue_key(), snap.position_ms))
+            } else {
+                None
+            }
+        });
+        if persisted_session.nav == NavDestination::NowPlaying && snap.current.is_none() {
+            persisted_session.nav = NavDestination::Home;
+        }
+        let restored_window_size = Size::new(
+            prefs.lw_window_width.clamp(920.0, 7680.0),
+            prefs.lw_window_height.clamp(620.0, 4320.0),
+        );
+        let restored_window_pos = match (prefs.lw_window_x, prefs.lw_window_y) {
+            (Some(x), Some(y))
+                if x.is_finite()
+                    && y.is_finite()
+                    && (-4000.0..=12000.0).contains(&x)
+                    && (-4000.0..=12000.0).contains(&y) =>
+            {
+                Some(Point::new(x, y))
+            }
+            _ => None,
+        };
+        let spotify_status = if prefs.is_spotify_connected() {
+            Some("Saved Spotify Web sp_dc cookie loaded — private playlists ready.".into())
+        } else {
+            None
+        };
+
+        let audio_meta_version = audio.meta_version();
         let pre_mute_volume = if prefs.lw_volume > 0.05 {
             prefs.lw_volume
         } else {
@@ -617,14 +714,17 @@ impl LastWaveApp {
             lyrics_repo,
             mpris_rx,
             snap,
-            nav: NavDestination::Home,
+            nav: persisted_session.nav,
             detail: DetailView::None,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
-            rail_expanded: true,
-            right_panel: RightPanelKind::None,
+            rail_expanded: persisted_session.rail_expanded,
+            right_panel: persisted_session.right_panel,
             resizing: None,
-            window_size: Size::new(1320.0, 840.0),
+            window_size: restored_window_size,
+            window_pos: restored_window_pos,
+            window_geom_dirty_at: None,
+            last_session_saved_at: Instant::now(),
             command_palette_open: false,
             command_query: String::new(),
             home_shelves: Vec::new(),
@@ -668,7 +768,7 @@ impl LastWaveApp {
             spotify_web,
             spotify_sp_dc_input: String::new(),
             spotify_connecting: false,
-            spotify_status: None,
+            spotify_status,
             spotify_playlists: Vec::new(),
             spotify_loading_playlists: false,
             liked_tracks,
@@ -679,7 +779,7 @@ impl LastWaveApp {
             playlist_importing: false,
             exclusions,
             exclusion_rows,
-            settings_section: SettingsSection::General,
+            settings_section: persisted_session.settings_section,
             settings_search: String::new(),
             cache_stats,
             cursor_pos: Point::new(200.0, 200.0),
@@ -717,6 +817,7 @@ impl LastWaveApp {
             jam_live_playing: false,
             jam_last_enforce_ms: 0,
             pending_jam_seek_ms: None,
+            pending_resume_ms,
             noctalia_load: load_noctalia_palette(),
             noctalia_last_check: Instant::now(),
             status_banner: None,
@@ -726,11 +827,25 @@ impl LastWaveApp {
             anim_phase: 0.0,
         };
 
-        let load_home = Task::perform(
+        let mut app = app;
+        let mut startup_tasks = vec![Task::perform(
             async move { innertube.fetch_home().await.map_err(|e| e.to_string()) },
             Message::HomeLoaded,
-        );
-        (app, load_home)
+        )];
+        if let Some(cur) = app.snap.current.clone() {
+            if let Some(art_task) = app.maybe_fetch_artwork(&cur.artwork_url) {
+                startup_tasks.push(art_task);
+            }
+            if app.right_panel == RightPanelKind::Lyrics || app.nav == NavDestination::NowPlaying {
+                startup_tasks.push(app.ensure_lyrics_for_current());
+            }
+        }
+        if app.nav == NavDestination::Playlists && app.prefs.is_spotify_connected() {
+            startup_tasks.push(app.load_spotify_playlists_task());
+        } else if app.nav == NavDestination::Jam {
+            startup_tasks.push(app.fetch_jam_counts_task());
+        }
+        (app, Task::batch(startup_tasks))
     }
 
     pub(crate) fn colors_palette(&self) -> WavePalette {
@@ -805,8 +920,14 @@ impl LastWaveApp {
             iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
                 Some(Message::EndResize)
             }
+            iced::Event::Window(iced::window::Event::Moved(pos)) => {
+                Some(Message::WindowMoved(pos))
+            }
             iced::Event::Window(iced::window::Event::Resized(size)) => {
                 Some(Message::WindowResized(size))
+            }
+            iced::Event::Window(iced::window::Event::CloseRequested) => {
+                Some(Message::CloseRequested)
             }
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 use iced::keyboard::key::{Key, Named};
@@ -828,6 +949,33 @@ impl LastWaveApp {
             Message::Tick => {
                 self.audio
                     .poll_snapshot(&mut self.snap, &mut self.audio_meta_version);
+                if let Some((ref key, target_ms)) = self.pending_resume_ms.clone() {
+                    if self.audio.has_loaded_audio()
+                        && self
+                            .snap
+                            .current
+                            .as_ref()
+                            .map(|cur| cur.queue_key() == *key)
+                            .unwrap_or(false)
+                    {
+                        self.pending_resume_ms = None;
+                        if target_ms > 800 {
+                            self.audio.seek_ms(target_ms);
+                            self.snap = self.audio.snapshot();
+                        }
+                    }
+                }
+                if let Some(dirty_at) = self.window_geom_dirty_at {
+                    if dirty_at.elapsed() >= Duration::from_millis(600) {
+                        self.window_geom_dirty_at = None;
+                        let _ = self.prefs.save_default();
+                    }
+                }
+                if self.snap.is_playing
+                    && self.last_session_saved_at.elapsed() >= Duration::from_secs(12)
+                {
+                    self.persist_session_now();
+                }
                 if self.snap.is_playing {
                     self.anim_phase = (self.anim_phase + 0.22) % std::f32::consts::TAU;
                 }
@@ -938,12 +1086,29 @@ impl LastWaveApp {
                 }
                 for cmd in cmds {
                     match cmd {
-                        MprisCommand::Next => return self.advance_next_track(),
-                        MprisCommand::Previous => return self.advance_prev_track(),
-                        MprisCommand::Play | MprisCommand::Pause | MprisCommand::PlayPause => {
+                        MprisCommand::Next => {
+                            self.pending_resume_ms = None;
+                            return self.advance_next_track();
+                        }
+                        MprisCommand::Previous => {
+                            self.pending_resume_ms = None;
+                            return self.advance_prev_track();
+                        }
+                        MprisCommand::Play | MprisCommand::PlayPause => {
+                            if !self.audio.has_loaded_audio() && !self.snap.is_loading {
+                                if let Some(track) = self.snap.current.clone() {
+                                    return self.start_playing_track(track);
+                                }
+                            }
                             self.audio
                                 .poll_snapshot(&mut self.snap, &mut self.audio_meta_version);
                             self.sync_discord_presence();
+                        }
+                        MprisCommand::Pause => {
+                            self.audio
+                                .poll_snapshot(&mut self.snap, &mut self.audio_meta_version);
+                            self.sync_discord_presence();
+                            self.persist_session_now();
                         }
                     }
                 }
@@ -1035,9 +1200,35 @@ impl LastWaveApp {
                 }
                 Task::none()
             }
+            Message::WindowMoved(pos) => {
+                self.window_pos = Some(pos);
+                if pos.x.is_finite()
+                    && pos.y.is_finite()
+                    && (-4000.0..=12000.0).contains(&pos.x)
+                    && (-4000.0..=12000.0).contains(&pos.y)
+                {
+                    self.prefs.lw_window_x = Some(pos.x);
+                    self.prefs.lw_window_y = Some(pos.y);
+                    self.window_geom_dirty_at = Some(Instant::now());
+                }
+                Task::none()
+            }
             Message::WindowResized(size) => {
                 self.window_size = size;
+                if size.width.is_finite()
+                    && size.height.is_finite()
+                    && size.width >= 320.0
+                    && size.height >= 240.0
+                {
+                    self.prefs.lw_window_width = size.width;
+                    self.prefs.lw_window_height = size.height;
+                    self.window_geom_dirty_at = Some(Instant::now());
+                }
                 Task::none()
+            }
+            Message::CloseRequested => {
+                self.save_session_and_window();
+                iced::exit()
             }
             Message::StartResize(target) => {
                 self.resizing = Some(target);
@@ -1106,8 +1297,7 @@ impl LastWaveApp {
                 self.seek_preview_ms = None;
                 self.lyrics_auto_follow = true;
                 self.lyrics_last_active_idx = None;
-                self.audio.seek_ms(ms.max(0.0) as u64);
-                self.snap = self.audio.snapshot();
+                self.seek_or_stage_resume(ms.max(0.0) as u64);
                 self.scroll_now_playing_lyrics_to_active()
             }
             Message::DismissBanner => {
@@ -1116,6 +1306,7 @@ impl LastWaveApp {
             }
             Message::Navigate(dest) => {
                 self.navigate_to(dest, DetailView::None);
+                self.persist_session_now();
                 self.command_palette_open = false;
                 self.context_menu = None;
                 if dest == NavDestination::Stats {
@@ -1150,6 +1341,7 @@ impl LastWaveApp {
                     self.nav = prev_nav;
                     self.detail = prev_detail;
                     self.context_menu = None;
+                    self.persist_session_now();
                 }
                 Task::none()
             }
@@ -1159,11 +1351,13 @@ impl LastWaveApp {
                     self.nav = next_nav;
                     self.detail = next_detail;
                     self.context_menu = None;
+                    self.persist_session_now();
                 }
                 Task::none()
             }
             Message::ToggleRail => {
                 self.rail_expanded = !self.rail_expanded;
+                self.persist_session_now();
                 Task::none()
             }
             Message::ToggleQueue => self.toggle_right_panel(RightPanelKind::Queue),
@@ -1324,6 +1518,7 @@ impl LastWaveApp {
             }
             Message::PlayTrack(track, queue, index) => {
                 self.context_menu = None;
+                self.pending_resume_ms = None;
                 let q = if queue.is_empty() {
                     vec![track.clone()]
                 } else {
@@ -1336,6 +1531,7 @@ impl LastWaveApp {
                 self.context_menu = None;
                 let mut q = self.snap.queue.clone();
                 if q.is_empty() {
+                    self.pending_resume_ms = None;
                     q.push(track.clone());
                     self.audio.set_queue(q, 0);
                     return self.start_playing_track(track);
@@ -1344,6 +1540,7 @@ impl LastWaveApp {
                 q.insert(insert_at, track.clone());
                 self.audio.set_queue(q, self.snap.queue_index);
                 self.snap = self.audio.snapshot();
+                self.persist_session_now();
                 self.status_banner = Some(format!("Playing \"{}\" next", track.title));
                 Task::none()
             }
@@ -1353,6 +1550,7 @@ impl LastWaveApp {
                 q.push(track.clone());
                 self.audio.set_queue(q, self.snap.queue_index);
                 self.snap = self.audio.snapshot();
+                self.persist_session_now();
                 self.status_banner = Some(format!("Added \"{}\" to queue", track.title));
                 Task::none()
             }
@@ -1537,17 +1735,31 @@ impl LastWaveApp {
                 Task::none()
             }
             Message::TogglePlayPause => {
+                if !self.audio.has_loaded_audio() {
+                    if self.snap.is_loading {
+                        return Task::none();
+                    }
+                    if let Some(track) = self.snap.current.clone() {
+                        return self.start_playing_track(track);
+                    }
+                    return Task::none();
+                }
                 self.audio.toggle_play_pause();
                 self.snap = self.audio.snapshot();
                 self.sync_discord_presence();
+                self.persist_session_now();
                 Task::none()
             }
-            Message::NextTrack => self.advance_next_track(),
-            Message::PrevTrack => self.advance_prev_track(),
+            Message::NextTrack => {
+                self.pending_resume_ms = None;
+                self.advance_next_track()
+            }
+            Message::PrevTrack => {
+                self.advance_prev_track()
+            }
             Message::SeekChanged(ms) => {
                 self.seek_preview_ms = None;
-                self.audio.seek_ms(ms.max(0.0) as u64);
-                self.snap = self.audio.snapshot();
+                self.seek_or_stage_resume(ms.max(0.0) as u64);
                 self.sync_discord_presence();
                 Task::none()
             }
@@ -1586,6 +1798,7 @@ impl LastWaveApp {
             }
             Message::JumpQueue(idx) => {
                 if let Some(track) = self.snap.queue.get(idx).cloned() {
+                    self.pending_resume_ms = None;
                     self.audio.set_queue(self.snap.queue.clone(), idx);
                     return self.start_playing_track(track);
                 }
@@ -1598,12 +1811,15 @@ impl LastWaveApp {
                     let next_idx = self.snap.queue_index.min(q.len().saturating_sub(1));
                     self.audio.set_queue(q, next_idx);
                     self.snap = self.audio.snapshot();
+                    self.persist_session_now();
                 }
                 Task::none()
             }
             Message::ClearQueue => {
+                self.pending_resume_ms = None;
                 self.audio.set_queue(Vec::new(), 0);
                 self.snap = self.audio.snapshot();
+                self.persist_session_now();
                 Task::none()
             }
             Message::LyricsLoaded(key, res) => {
@@ -1744,6 +1960,7 @@ impl LastWaveApp {
             }
             Message::SelectSettingsSection(sec) => {
                 self.settings_section = sec;
+                self.persist_session_now();
                 Task::none()
             }
             Message::SettingsSearchChanged(q) => {
@@ -2453,9 +2670,11 @@ impl LastWaveApp {
     fn toggle_right_panel(&mut self, kind: RightPanelKind) -> Task<Message> {
         if self.right_panel == kind {
             self.right_panel = RightPanelKind::None;
+            self.persist_session_now();
             Task::none()
         } else {
             self.right_panel = kind;
+            self.persist_session_now();
             if kind == RightPanelKind::Lyrics {
                 self.ensure_lyrics_for_current()
             } else {
@@ -2521,6 +2740,14 @@ impl LastWaveApp {
         if reset_retry {
             self.stream_retried_for_current = false;
         }
+        if self
+            .pending_resume_ms
+            .as_ref()
+            .map(|(k, _)| k != &track.queue_key())
+            .unwrap_or(false)
+        {
+            self.pending_resume_ms = None;
+        }
         self.lyrics = None;
         self.lyrics_for_key.clear();
         self.lyrics_excludes.clear();
@@ -2549,6 +2776,7 @@ impl LastWaveApp {
                 .load_and_play_source(track.clone(), url, HashMap::new(), mime, badge.into());
             self.snap = self.audio.snapshot();
             self.sync_discord_presence();
+            self.persist_session_now();
             return self.ensure_lyrics_for_current();
         }
 
@@ -2558,6 +2786,7 @@ impl LastWaveApp {
 
         self.audio.set_loading(track.clone(), true, None);
         self.snap = self.audio.snapshot();
+        self.persist_session_now();
         let yt = self.innertube.clone();
         let db = self.db.clone();
         let tier = self.prefs.lossless_tier();
@@ -2586,6 +2815,7 @@ impl LastWaveApp {
     }
 
     fn advance_next_track(&mut self) -> Task<Message> {
+        self.pending_resume_ms = None;
         let len = self.snap.queue.len();
         if len == 0 {
             return Task::none();
@@ -2610,18 +2840,93 @@ impl LastWaveApp {
 
     fn advance_prev_track(&mut self) -> Task<Message> {
         if self.snap.position_ms > 3000 {
-            self.audio.seek_ms(0);
-            self.snap = self.audio.snapshot();
+            self.seek_or_stage_resume(0);
             return Task::none();
         }
         if self.snap.queue_index > 0 {
             let prev = self.snap.queue_index - 1;
             if let Some(track) = self.snap.queue.get(prev).cloned() {
+                self.pending_resume_ms = None;
                 self.audio.set_queue(self.snap.queue.clone(), prev);
                 return self.start_playing_track(track);
             }
         }
         Task::none()
+    }
+
+    /// Seek active PCM audio immediately, or update staged resume offset when restored paused.
+    fn seek_or_stage_resume(&mut self, pos_ms: u64) {
+        if self.audio.has_loaded_audio() {
+            self.audio.seek_ms(pos_ms);
+            self.snap = self.audio.snapshot();
+        } else if let Some(track) = self.snap.current.clone() {
+            let max_ms = self.snap.duration_ms.max(track.duration_ms).max(pos_ms);
+            let capped = pos_ms.min(max_ms);
+            self.audio.restore_paused_state(
+                self.snap.queue.clone(),
+                self.snap.queue_index,
+                capped,
+                self.snap.duration_ms,
+            );
+            self.snap = self.audio.snapshot();
+            self.pending_resume_ms = if capped > 800 {
+                Some((track.queue_key(), capped))
+            } else {
+                None
+            };
+        }
+        self.persist_session_now();
+    }
+
+    fn persist_session_now(&mut self) {
+        let mut queue = self.snap.queue.clone();
+        let mut queue_index = self.snap.queue_index;
+        if queue.len() > 200 {
+            let start = queue_index.saturating_sub(50);
+            let end = (start + 200).min(queue.len());
+            queue = queue[start..end].to_vec();
+            queue_index = queue_index.saturating_sub(start);
+        }
+        let state = PersistedSessionState {
+            nav: self.nav,
+            right_panel: self.right_panel,
+            settings_section: self.settings_section,
+            rail_expanded: self.rail_expanded,
+            queue,
+            queue_index,
+            position_ms: self.snap.position_ms,
+            duration_ms: self.snap.duration_ms,
+        };
+        if let Ok(json) = serde_json::to_string(&state) {
+            self.db.save_playback_session(&json);
+        }
+        self.last_session_saved_at = Instant::now();
+    }
+
+    fn save_session_and_window(&mut self) {
+        self.audio
+            .poll_snapshot(&mut self.snap, &mut self.audio_meta_version);
+        if self.window_size.width.is_finite()
+            && self.window_size.height.is_finite()
+            && self.window_size.width >= 320.0
+            && self.window_size.height >= 240.0
+        {
+            self.prefs.lw_window_width = self.window_size.width;
+            self.prefs.lw_window_height = self.window_size.height;
+        }
+        if let Some(pos) = self.window_pos {
+            if pos.x.is_finite()
+                && pos.y.is_finite()
+                && (-4000.0..=12000.0).contains(&pos.x)
+                && (-4000.0..=12000.0).contains(&pos.y)
+            {
+                self.prefs.lw_window_x = Some(pos.x);
+                self.prefs.lw_window_y = Some(pos.y);
+            }
+        }
+        self.window_geom_dirty_at = None;
+        let _ = self.prefs.save_default();
+        self.persist_session_now();
     }
 
     fn ensure_lyrics_for_current(&mut self) -> Task<Message> {
@@ -3347,5 +3652,31 @@ mod tests {
         );
         let other = "https://i.scdn.co/image/ab67616d0000b2731234";
         assert_eq!(compact_artwork_url(other), other);
+    }
+
+    #[test]
+    fn persisted_session_roundtrips_with_defaults() {
+        let s = PersistedSessionState {
+            nav: NavDestination::Playlists,
+            right_panel: RightPanelKind::Lyrics,
+            settings_section: SettingsSection::Integrations,
+            rail_expanded: false,
+            queue: vec![PlayableTrack::new("Track One", "Artist")],
+            queue_index: 0,
+            position_ms: 42_500,
+            duration_ms: 195_000,
+        };
+        let raw = serde_json::to_string(&s).expect("serialize session");
+        let parsed: PersistedSessionState = serde_json::from_str(&raw).expect("deserialize session");
+        assert_eq!(parsed.nav, NavDestination::Playlists);
+        assert_eq!(parsed.right_panel, RightPanelKind::Lyrics);
+        assert_eq!(parsed.settings_section, SettingsSection::Integrations);
+        assert!(!parsed.rail_expanded);
+        assert_eq!(parsed.queue.len(), 1);
+        assert_eq!(parsed.position_ms, 42_500);
+        let partial: PersistedSessionState =
+            serde_json::from_str("{}").expect("partial session defaults");
+        assert_eq!(partial.nav, NavDestination::Home);
+        assert!(partial.rail_expanded);
     }
 }
