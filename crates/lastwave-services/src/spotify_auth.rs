@@ -1,0 +1,1232 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use hmac::{Hmac, Mac};
+use parking_lot::Mutex;
+use regex::Regex;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha1::Sha1;
+
+use lastwave_core::AppDatabase;
+use lastwave_innertube::InnerTubeClient;
+
+use crate::playlist_import::{
+    ImportedPlaylistReport, PlaylistLinkPage, PlaylistLinkRow, PlaylistLinkSource,
+    import_playlist_page,
+};
+
+type HmacSha1 = Hmac<Sha1>;
+
+const ORIGIN: &str = "https://open.spotify.com";
+const APP_VERSION: &str = "1.2.62.476.g2ad6e7f3";
+const CLIENT_ID: &str = "d8a5ed958d274c2e8ee717e6a4b0971d";
+const CLIENT_TOKEN_URL: &str = "https://clienttoken.spotify.com/v1/clienttoken";
+const SERVER_TIME_URL: &str = "https://open.spotify.com/api/server-time";
+const SESSION_TOKEN_URL: &str = "https://open.spotify.com/api/token";
+const PATHFINDER_V1_URL: &str = "https://api-partner.spotify.com/pathfinder/v1/query";
+
+const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+    (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
+const CLIENT_TOKEN_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+    (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
+
+const SECRETS_DICT_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/xyloflake/spot-secrets-go/refs/heads/main/secrets/secretDict.json",
+    "https://cdn.jsdelivr.net/gh/xyloflake/spot-secrets-go@main/secrets/secretDict.json",
+];
+
+const KNOWN_LIBRARY_HASH: &str = "390c78e5b951029bad359785e69b07b536a509c581cbcd0aded5e5067f187455";
+const KNOWN_PLAYLIST_HASH: &str = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
+const KNOWN_LIKED_HASH: &str = "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240";
+
+const MIN_PERSONAL_TOKEN_LEN: usize = 100;
+const TOKEN_GRACE_MS: u64 = 60_000;
+const MAX_SECRET_ATTEMPTS: usize = 4;
+
+static SPOTIFY_HTTP: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(4)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+});
+
+static SPDC_KV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"sp_dc\s*=\s*([^;\s]+)").unwrap());
+static SPDC_TABLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|\s)sp_dc\s+(\S+)").unwrap());
+static PLAYER_BUNDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"https://open\.spotifycdn\.com/cdn/build/web-player/[A-Za-z0-9._~-]+\.(?:js|mjs)")
+        .unwrap()
+});
+static OP_HASH_TUPLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["'](\w+)["']\s*,\s*["']query["']\s*,\s*["']([0-9a-f]{64})["']"#).unwrap()
+});
+static OP_HASH_NAMED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"name:\s*["'](\w+)["']\s*,\s*operation:\s*["']query["']\s*,\s*sha256Hash:\s*["']([0-9a-f]{64})["']"#).unwrap()
+});
+static SECRET_EXTRACT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"secret:\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")\s*,\s*version:\s*(\d+)"#)
+        .unwrap()
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotifySessionCheck {
+    Ok,
+    Missing,
+    Refused,
+    Unreachable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifySecret {
+    pub value: String,
+    pub version: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpotifyPlaylistSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub artwork_url: String,
+    pub track_count: usize,
+    pub owner: String,
+}
+
+impl SpotifyPlaylistSummary {
+    pub const LIKED_ID: &'static str = "__liked__";
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpotifyTrackRow {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub artwork_url: String,
+    pub duration_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpotifyPlaylistContent {
+    pub title: String,
+    pub owner: String,
+    pub artwork_url: String,
+    pub tracks: Vec<SpotifyTrackRow>,
+}
+
+impl SpotifyPlaylistContent {
+    pub fn into_link_page(&self) -> PlaylistLinkPage {
+        PlaylistLinkPage {
+            source: PlaylistLinkSource::Spotify,
+            title: self.title.clone(),
+            rows: self
+                .tracks
+                .iter()
+                .map(|t| PlaylistLinkRow {
+                    title: t.title.clone(),
+                    artist: t.artist.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Accepts `sp_dc=...`, a full Cookie header, the bare token value, or a row pasted
+/// from browser DevTools cookie tables.
+pub fn new_spotify_device_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn clean_sp_dc(raw: &str) -> String {
+    let mut v = raw.trim().to_string();
+    if let Some(cap) = SPDC_KV_RE.captures(&v) {
+        if let Some(m) = cap.get(1) {
+            v = m.as_str().to_string();
+        }
+    } else if let Some(cap) = SPDC_TABLE_RE.captures(&v) {
+        if let Some(m) = cap.get(1) {
+            v = m.as_str().to_string();
+        }
+    }
+    v = v.replace(['"', '\''], "");
+    v.retain(|c| !c.is_whitespace() && !matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}'));
+    if v.contains('%') {
+        if let Ok(decoded) = percent_decode(&v) {
+            v = decoded;
+        }
+    }
+    v
+}
+
+fn percent_decode(s: &str) -> Result<String, std::string::FromUtf8Error> {
+    let mut bytes = Vec::with_capacity(s.len());
+    let raw = s.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&raw[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                    bytes.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8(bytes)
+}
+
+/// RFC 4226 / RFC 6238 HMAC-SHA1 TOTP (6 digits, 30-second step).
+pub fn generate_otp(key: &[u8], timestamp_secs: u64) -> String {
+    let counter = timestamp_secs / 30;
+    let mut mac = HmacSha1::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(&counter.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = (digest[digest.len() - 1] & 0x0f) as usize;
+    let binary = ((digest[offset] as u32 & 0x7f) << 24)
+        | ((digest[offset + 1] as u32 & 0xff) << 16)
+        | ((digest[offset + 2] as u32 & 0xff) << 8)
+        | (digest[offset + 3] as u32 & 0xff);
+    format!("{:06}", binary % 1_000_000)
+}
+
+fn fallback_secrets() -> Vec<SpotifySecret> {
+    let specs: &[(&[u8], i32)] = &[
+        (
+            &[
+                44, 55, 47, 42, 70, 40, 34, 114, 76, 74, 50, 111, 120, 97, 75, 76, 94, 102, 43, 69,
+                49, 120, 118, 80, 64, 78,
+            ],
+            61,
+        ),
+        (
+            &[
+                79, 109, 69, 123, 90, 65, 46, 74, 94, 34, 58, 48, 70, 71, 92, 85, 122, 63, 91, 64,
+                87, 87,
+            ],
+            60,
+        ),
+        (
+            &[
+                123, 105, 79, 70, 110, 59, 52, 125, 60, 49, 80, 70, 89, 75, 80, 86, 63, 53, 123, 37,
+                117, 49, 52, 93, 77, 62, 47, 86, 48, 104, 68, 72,
+            ],
+            59,
+        ),
+    ];
+    specs
+        .iter()
+        .map(|(codes, ver)| SpotifySecret {
+            value: codes.iter().map(|&b| b as char).collect(),
+            version: *ver,
+        })
+        .collect()
+}
+
+pub fn parse_secret_dict(body: &str) -> Vec<SpotifySecret> {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in map {
+        let Ok(version) = k.parse::<i32>() else {
+            continue;
+        };
+        let Some(arr) = v.as_array() else {
+            continue;
+        };
+        if arr.is_empty() {
+            continue;
+        }
+        let mut s = String::with_capacity(arr.len());
+        for item in arr {
+            if let Some(code) = item.as_u64() {
+                if let Some(ch) = char::from_u32(code as u32) {
+                    s.push(ch);
+                }
+            }
+        }
+        if !s.is_empty() {
+            out.push(SpotifySecret { value: s, version });
+        }
+    }
+    out.sort_by(|a, b| b.version.cmp(&a.version));
+    out
+}
+
+pub fn decode_stored_secret(raw: &str) -> Option<SpotifySecret> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let version = val.get("v")?.as_i64()? as i32;
+    let codes = val.get("c")?.as_array()?;
+    if codes.is_empty() {
+        return None;
+    }
+    let value: String = codes
+        .iter()
+        .filter_map(|n| n.as_u64().and_then(|c| char::from_u32(c as u32)))
+        .collect();
+    if value.is_empty() {
+        None
+    } else {
+        Some(SpotifySecret { value, version })
+    }
+}
+
+pub fn encode_stored_secret(secret: &SpotifySecret) -> String {
+    let codes: Vec<u32> = secret.value.chars().map(|c| c as u32).collect();
+    json!({ "v": secret.version, "c": codes }).to_string()
+}
+
+fn xor_secret_key(secret: &SpotifySecret) -> Vec<u8> {
+    let mut key_text = String::new();
+    for (i, ch) in secret.value.chars().enumerate() {
+        let code = (ch as u32) ^ (((i as u32) % 33) + 9);
+        key_text.push_str(&code.to_string());
+    }
+    key_text.into_bytes()
+}
+
+fn unescape_js_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn extract_player_secrets_from_script(script: &str) -> Vec<SpotifySecret> {
+    let mut out = Vec::new();
+    for cap in SECRET_EXTRACT_RE.captures_iter(script) {
+        let raw = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
+        let ver = cap.get(3).and_then(|m| m.as_str().parse::<i32>().ok());
+        if let (false, Some(version)) = (raw.is_empty(), ver) {
+            out.push(SpotifySecret {
+                value: unescape_js_string(raw),
+                version,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.version.cmp(&a.version));
+    out
+}
+
+fn extract_query_hashes_from_script(script: &str, out: &mut HashMap<String, String>) {
+    for cap in OP_HASH_TUPLE_RE.captures_iter(script) {
+        if let (Some(op), Some(hash)) = (cap.get(1), cap.get(2)) {
+            out.entry(op.as_str().to_string())
+                .or_insert_with(|| hash.as_str().to_string());
+        }
+    }
+    for cap in OP_HASH_NAMED_RE.captures_iter(script) {
+        if let (Some(op), Some(hash)) = (cap.get(1), cap.get(2)) {
+            out.entry(op.as_str().to_string())
+                .or_insert_with(|| hash.as_str().to_string());
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct AuthCache {
+    sp_dc: String,
+    personal_token: Option<String>,
+    personal_exp_ms: u64,
+    client_token: Option<String>,
+    client_exp_ms: u64,
+    remembered_secret: String,
+    live_secrets: Option<(u64, Vec<SpotifySecret>)>,
+    live_hashes: HashMap<String, String>,
+}
+
+/// Pure-Rust Spotify Web session client authenticating via user `sp_dc` cookie +
+/// RFC 6238 TOTP token exchange and `clienttoken` minting.
+#[derive(Clone)]
+pub struct SpotifyAuth {
+    http: Client,
+    cache: Arc<Mutex<AuthCache>>,
+}
+
+impl Default for SpotifyAuth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpotifyAuth {
+    pub fn new() -> Self {
+        Self {
+            http: SPOTIFY_HTTP.clone(),
+            cache: Arc::new(Mutex::new(AuthCache::default())),
+        }
+    }
+
+    pub fn invalidate(&self) {
+        let mut g = self.cache.lock();
+        g.personal_token = None;
+        g.personal_exp_ms = 0;
+        g.live_hashes.clear();
+    }
+
+    fn web_headers(sp_dc: &str) -> reqwest::header::HeaderMap {
+        let mut h = reqwest::header::HeaderMap::new();
+        let cookie = format!("sp_dc={sp_dc}");
+        let entries = [
+            ("User-Agent", WEB_UA),
+            ("Accept", "application/json"),
+            ("Cookie", cookie.as_str()),
+            ("App-platform", "WebPlayer"),
+            ("Spotify-App-Version", APP_VERSION),
+            ("Origin", ORIGIN),
+            ("Referer", "https://open.spotify.com/"),
+        ];
+        for (k, v) in entries {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                h.insert(name, val);
+            }
+        }
+        h
+    }
+
+    async fn server_seconds(&self, sp_dc: &str) -> u64 {
+        let resp = self
+            .http
+            .get(SERVER_TIME_URL)
+            .headers(Self::web_headers(sp_dc))
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(json) = r.json::<Value>().await {
+                    if let Some(ts) = json.get("serverTime").and_then(Value::as_u64) {
+                        return ts;
+                    }
+                }
+            }
+        }
+        now_ms() / 1000
+    }
+
+    async fn fetch_player_bundles(&self, max_bundles: usize) -> Vec<String> {
+        let Ok(page_resp) = self
+            .http
+            .get(ORIGIN)
+            .header("User-Agent", WEB_UA)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !page_resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(html) = page_resp.text().await else {
+            return Vec::new();
+        };
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        for m in PLAYER_BUNDLE_RE.find_iter(&html) {
+            let u = m.as_str().to_string();
+            if seen.insert(u.clone()) {
+                urls.push(u);
+                if urls.len() >= max_bundles {
+                    break;
+                }
+            }
+        }
+        let mut bodies = Vec::new();
+        for u in urls {
+            if let Ok(r) = self
+                .http
+                .get(&u)
+                .header("User-Agent", WEB_UA)
+                .header("Referer", ORIGIN)
+                .send()
+                .await
+            {
+                if r.status().is_success() {
+                    if let Ok(txt) = r.text().await {
+                        let mut g = self.cache.lock();
+                        extract_query_hashes_from_script(&txt, &mut g.live_hashes);
+                        bodies.push(txt);
+                    }
+                }
+            }
+        }
+        bodies
+    }
+
+    async fn player_secrets(&self) -> Vec<SpotifySecret> {
+        let t = now_ms();
+        if let Some((fetched_at, cached)) = self.cache.lock().live_secrets.clone() {
+            if t.saturating_sub(fetched_at) < 6 * 3600 * 1000 && !cached.is_empty() {
+                return cached;
+            }
+        }
+        let bodies = self.fetch_player_bundles(12).await;
+        let mut secrets = Vec::new();
+        for body in bodies {
+            secrets.extend(extract_player_secrets_from_script(&body));
+        }
+        secrets.sort_by(|a, b| b.version.cmp(&a.version));
+        if !secrets.is_empty() {
+            self.cache.lock().live_secrets = Some((now_ms(), secrets.clone()));
+        }
+        secrets
+    }
+
+    async fn read_remote_secret_dict(&self) -> Vec<SpotifySecret> {
+        for url in SECRETS_DICT_URLS {
+            if let Ok(resp) = self.http.get(*url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(txt) = resp.text().await {
+                        let parsed = parse_secret_dict(&txt);
+                        if !parsed.is_empty() {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    async fn secret_candidates(&self, remembered_raw: &str) -> Vec<SpotifySecret> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        fn push_unique(
+            out: &mut Vec<SpotifySecret>,
+            seen: &mut HashSet<String>,
+            s: SpotifySecret,
+        ) {
+            let k = format!("{}:{}", s.version, s.value);
+            if seen.insert(k) {
+                out.push(s);
+            }
+        }
+
+        if let Some(s) = decode_stored_secret(remembered_raw) {
+            push_unique(&mut out, &mut seen, s);
+        }
+        for s in self.player_secrets().await {
+            push_unique(&mut out, &mut seen, s);
+        }
+        if out.len() < MAX_SECRET_ATTEMPTS {
+            for s in self.read_remote_secret_dict().await {
+                push_unique(&mut out, &mut seen, s);
+            }
+        }
+        for s in fallback_secrets() {
+            push_unique(&mut out, &mut seen, s);
+        }
+        out
+    }
+
+    async fn request_personal_token(
+        &self,
+        sp_dc: &str,
+        otp_client: &str,
+        otp_server: &str,
+        version: i32,
+        reason: &str,
+    ) -> Option<Value> {
+        let url = format!(
+            "{SESSION_TOKEN_URL}?reason={reason}&productType=web-player\
+             &totp={otp_client}&totpServer={otp_server}&totpVer={version}"
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .headers(Self::web_headers(sp_dc))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    }
+
+    /// Exchanges `sp_dc` for a personal Web Player token and reports status plus any updated OTP secret JSON.
+    pub async fn verify_and_connect(
+        &self,
+        raw_sp_dc: &str,
+        remembered_secret: &str,
+    ) -> (SpotifySessionCheck, Option<String>) {
+        let cookie = clean_sp_dc(raw_sp_dc);
+        if cookie.is_empty() {
+            return (SpotifySessionCheck::Missing, None);
+        }
+
+        let server_secs = self.server_seconds(&cookie).await;
+        let client_secs = now_ms() / 1000;
+        let secrets = self.secret_candidates(remembered_secret).await;
+        let mut saw_answer = false;
+
+        for secret in secrets.into_iter().take(MAX_SECRET_ATTEMPTS) {
+            let key = xor_secret_key(&secret);
+            let otp_client = generate_otp(&key, client_secs);
+            let otp_server = generate_otp(&key, server_secs);
+            for reason in ["transport", "init"] {
+                let Some(json) = self
+                    .request_personal_token(&cookie, &otp_client, &otp_server, secret.version, reason)
+                    .await
+                else {
+                    continue;
+                };
+                saw_answer = true;
+                let is_anon = json.get("isAnonymous").and_then(Value::as_bool) == Some(true);
+                let token = json.get("accessToken").and_then(Value::as_str).unwrap_or("");
+                if !is_anon && token.len() >= MIN_PERSONAL_TOKEN_LEN {
+                    let exp_ms = json
+                        .get("accessTokenExpirationTimestampMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| now_ms() + 3_600_000);
+                    let encoded_secret = encode_stored_secret(&secret);
+                    let mut g = self.cache.lock();
+                    g.sp_dc = cookie;
+                    g.personal_token = Some(token.to_string());
+                    g.personal_exp_ms = exp_ms;
+                    g.remembered_secret = encoded_secret.clone();
+                    return (SpotifySessionCheck::Ok, Some(encoded_secret));
+                }
+            }
+        }
+
+        if saw_answer {
+            (SpotifySessionCheck::Refused, None)
+        } else {
+            (SpotifySessionCheck::Unreachable, None)
+        }
+    }
+
+    pub async fn personal_token(
+        &self,
+        raw_sp_dc: &str,
+        remembered_secret: &str,
+    ) -> Result<(String, Option<String>)> {
+        let cookie = clean_sp_dc(raw_sp_dc);
+        if cookie.is_empty() {
+            anyhow::bail!("Spotify sp_dc cookie is not configured.");
+        }
+        {
+            let g = self.cache.lock();
+            if g.sp_dc == cookie {
+                if let Some(ref tok) = g.personal_token {
+                    if now_ms() + TOKEN_GRACE_MS < g.personal_exp_ms {
+                        return Ok((tok.clone(), None));
+                    }
+                }
+            }
+        }
+        let sec = if remembered_secret.is_empty() {
+            self.cache.lock().remembered_secret.clone()
+        } else {
+            remembered_secret.to_string()
+        };
+        let (check, updated_secret) = self.verify_and_connect(&cookie, &sec).await;
+        match check {
+            SpotifySessionCheck::Ok => {
+                let tok = self
+                    .cache
+                    .lock()
+                    .personal_token
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("Spotify token missing after verify"))?;
+                Ok((tok, updated_secret))
+            }
+            SpotifySessionCheck::Refused => anyhow::bail!(
+                "Spotify refused the sp_dc cookie (guest session returned — copy a fresh sp_dc from open.spotify.com)."
+            ),
+            SpotifySessionCheck::Missing => anyhow::bail!("Spotify sp_dc cookie is empty."),
+            SpotifySessionCheck::Unreachable => {
+                anyhow::bail!("Could not reach Spotify auth servers.")
+            }
+        }
+    }
+
+    pub async fn client_token(&self, device_id: &str) -> Option<String> {
+        {
+            let g = self.cache.lock();
+            if let Some(ref tok) = g.client_token {
+                if now_ms() + TOKEN_GRACE_MS < g.client_exp_ms {
+                    return Some(tok.clone());
+                }
+            }
+        }
+        let did = if device_id.trim().is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            device_id.to_string()
+        };
+        let body = json!({
+            "client_data": {
+                "client_version": APP_VERSION,
+                "client_id": CLIENT_ID,
+                "js_sdk_data": {
+                    "device_brand": "Apple",
+                    "device_model": "unknown",
+                    "os": "macos",
+                    "os_version": "10.15.7",
+                    "device_id": did,
+                    "device_type": "computer"
+                }
+            }
+        });
+        let resp = self
+            .http
+            .post(CLIENT_TOKEN_URL)
+            .header("User-Agent", CLIENT_TOKEN_UA)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let json = resp.json::<Value>().await.ok()?;
+        let granted = json.get("granted_token")?;
+        let token = granted.get("token")?.as_str()?.to_string();
+        let ttl_secs = granted
+            .get("expires_after_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(7200);
+        let mut g = self.cache.lock();
+        g.client_token = Some(token.clone());
+        g.client_exp_ms = now_ms() + ttl_secs * 1000;
+        Some(token)
+    }
+
+    async fn query_hash(&self, operation: &str, known_default: &str, force_refresh: bool) -> String {
+        if !force_refresh {
+            if let Some(h) = self.cache.lock().live_hashes.get(operation).cloned() {
+                return h;
+            }
+        }
+        if force_refresh {
+            let _ = self.fetch_player_bundles(10).await;
+            if let Some(h) = self.cache.lock().live_hashes.get(operation).cloned() {
+                return h;
+            }
+        }
+        known_default.to_string()
+    }
+}
+
+/// High-level Spotify Web Player Pathfinder GraphQL client powered by [`SpotifyAuth`].
+#[derive(Clone)]
+pub struct SpotifyWebApi {
+    pub auth: SpotifyAuth,
+}
+
+impl Default for SpotifyWebApi {
+    fn default() -> Self {
+        Self::new(SpotifyAuth::new())
+    }
+}
+
+impl SpotifyWebApi {
+    pub fn new(auth: SpotifyAuth) -> Self {
+        Self { auth }
+    }
+
+    async fn pathfinder_query(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+        operation: &str,
+        known_hash: &str,
+        variables: &Value,
+    ) -> Result<Value> {
+        let (personal, _) = self.auth.personal_token(sp_dc, remembered_secret).await?;
+        let client_tok = self.auth.client_token(device_id).await;
+
+        for refresh in [false, true] {
+            let hash = self.auth.query_hash(operation, known_hash, refresh).await;
+            let vars_str = serde_json::to_string(variables)?;
+            let ext_str = serde_json::to_string(&json!({
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": hash
+                }
+            }))?;
+
+            let mut req = self
+                .auth
+                .http
+                .get(PATHFINDER_V1_URL)
+                .query(&[
+                    ("operationName", operation),
+                    ("variables", vars_str.as_str()),
+                    ("extensions", ext_str.as_str()),
+                ])
+                .header("Authorization", format!("Bearer {personal}"))
+                .header("User-Agent", WEB_UA)
+                .header("Accept", "application/json");
+            if let Some(ref ct) = client_tok {
+                req = req.header("Client-Token", ct);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            if status.is_success() {
+                let json: Value = resp.json().await?;
+                if json.get("errors").is_none() || refresh {
+                    return Ok(json);
+                }
+                continue;
+            }
+            if status.as_u16() == 401 {
+                self.auth.invalidate();
+                anyhow::bail!("Spotify access token expired or unauthorized (HTTP 401).");
+            }
+            if !refresh {
+                continue;
+            }
+            anyhow::bail!("Spotify Pathfinder {operation} failed (HTTP {status}).");
+        }
+        anyhow::bail!("Spotify Pathfinder query failed for {operation}")
+    }
+
+    /// Lists the signed-in Spotify account's Liked Songs (if non-empty) and playlists.
+    pub async fn user_playlists(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+    ) -> Result<Vec<SpotifyPlaylistSummary>> {
+        let mut out = Vec::new();
+
+        // Probe Liked Songs count first so it leads the list when non-empty.
+        if let Ok(liked_head) = self
+            .pathfinder_query(
+                sp_dc,
+                remembered_secret,
+                device_id,
+                "fetchLibraryTracks",
+                KNOWN_LIKED_HASH,
+                &json!({ "offset": 0, "limit": 1 }),
+            )
+            .await
+        {
+            let liked_total = liked_head
+                .pointer("/data/me/library/tracks/totalCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            if liked_total > 0 {
+                out.push(SpotifyPlaylistSummary {
+                    id: SpotifyPlaylistSummary::LIKED_ID.to_string(),
+                    name: "Liked Songs".to_string(),
+                    description: "Your Spotify Liked Songs library".to_string(),
+                    artwork_url: String::new(),
+                    track_count: liked_total,
+                    owner: "Spotify".to_string(),
+                });
+            }
+        }
+
+        let mut offset = 0usize;
+        for _page in 0..6 {
+            let vars = json!({
+                "filters": ["Playlists"],
+                "order": Value::Null,
+                "textFilter": Value::Null,
+                "features": [],
+                "limit": 50,
+                "offset": offset,
+                "flatten": false,
+                "expandedFolders": [],
+                "folderUri": Value::Null,
+                "includeFoldersWhenFlattening": true
+            });
+            let root = self
+                .pathfinder_query(
+                    sp_dc,
+                    remembered_secret,
+                    device_id,
+                    "libraryV3",
+                    KNOWN_LIBRARY_HASH,
+                    &vars,
+                )
+                .await?;
+            let Some(lib) = root.pointer("/data/me/libraryV3") else {
+                break;
+            };
+            let Some(items) = lib.get("items").and_then(Value::as_array) else {
+                break;
+            };
+            if items.is_empty() {
+                break;
+            }
+            for it in items {
+                let Some(wrapper) = it.get("item") else {
+                    continue;
+                };
+                if wrapper.get("__typename").and_then(Value::as_str)
+                    != Some("PlaylistResponseWrapper")
+                {
+                    continue;
+                }
+                let Some(data) = wrapper.get("data") else {
+                    continue;
+                };
+                let uri = data.get("uri").and_then(Value::as_str).unwrap_or("");
+                let Some(id) = uri.strip_prefix("spotify:playlist:") else {
+                    continue;
+                };
+                if id.is_empty() {
+                    continue;
+                }
+                let track_count = data
+                    .pointer("/content/totalCount")
+                    .or_else(|| data.pointer("/tracks/total"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                out.push(SpotifyPlaylistSummary {
+                    id: id.to_string(),
+                    name: data
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Spotify playlist")
+                        .to_string(),
+                    description: data
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    artwork_url: first_spotify_image(data.get("images")),
+                    track_count,
+                    owner: data
+                        .pointer("/ownerV2/data/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+            let total = lib.get("totalCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+            offset += items.len();
+            if offset >= total {
+                break;
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub async fn fetch_playlist_content(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+        playlist_id: &str,
+    ) -> Result<SpotifyPlaylistContent> {
+        if playlist_id == SpotifyPlaylistSummary::LIKED_ID {
+            self.fetch_liked_songs(sp_dc, remembered_secret, device_id)
+                .await
+        } else {
+            self.fetch_playlist_by_id(sp_dc, remembered_secret, device_id, playlist_id)
+                .await
+        }
+    }
+
+    async fn fetch_playlist_by_id(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+        playlist_id: &str,
+    ) -> Result<SpotifyPlaylistContent> {
+        let mut tracks = Vec::new();
+        let mut title = "Spotify playlist".to_string();
+        let mut owner = String::new();
+        let mut artwork_url = String::new();
+        let mut offset = 0usize;
+        let mut total = usize::MAX;
+
+        for page in 0..30 {
+            if offset >= total {
+                break;
+            }
+            let vars = json!({
+                "uri": format!("spotify:playlist:{playlist_id}"),
+                "offset": offset,
+                "limit": 100,
+                "enableWatchFeedEntrypoint": false
+            });
+            let root = self
+                .pathfinder_query(
+                    sp_dc,
+                    remembered_secret,
+                    device_id,
+                    "fetchPlaylist",
+                    KNOWN_PLAYLIST_HASH,
+                    &vars,
+                )
+                .await?;
+            let Some(pl) = root.pointer("/data/playlistV2") else {
+                if page == 0 {
+                    anyhow::bail!("Spotify returned no playlistV2 data for {playlist_id}");
+                }
+                break;
+            };
+            if page == 0 {
+                title = pl
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Spotify playlist")
+                    .to_string();
+                owner = pl
+                    .pointer("/ownerV2/data/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                artwork_url = first_spotify_image(pl.get("images"));
+            }
+            total = pl
+                .pointer("/content/totalCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let Some(items) = pl.pointer("/content/items").and_then(Value::as_array) else {
+                break;
+            };
+            if items.is_empty() {
+                break;
+            }
+            for it in items {
+                let data = it.pointer("/itemV2/data").or_else(|| it.get("track"));
+                if let Some(row) = data.and_then(parse_spotify_track_row) {
+                    tracks.push(row);
+                }
+            }
+            offset += items.len();
+        }
+
+        Ok(SpotifyPlaylistContent {
+            title,
+            owner,
+            artwork_url,
+            tracks,
+        })
+    }
+
+    async fn fetch_liked_songs(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+    ) -> Result<SpotifyPlaylistContent> {
+        let mut tracks = Vec::new();
+        let mut offset = 0usize;
+        let mut total = usize::MAX;
+
+        for page in 0..40 {
+            if offset >= total {
+                break;
+            }
+            let vars = json!({
+                "offset": offset,
+                "limit": 50
+            });
+            let root = self
+                .pathfinder_query(
+                    sp_dc,
+                    remembered_secret,
+                    device_id,
+                    "fetchLibraryTracks",
+                    KNOWN_LIKED_HASH,
+                    &vars,
+                )
+                .await?;
+            let Some(lib_tracks) = root.pointer("/data/me/library/tracks") else {
+                if page == 0 {
+                    anyhow::bail!("Spotify returned no library tracks data.");
+                }
+                break;
+            };
+            total = lib_tracks
+                .get("totalCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let Some(items) = lib_tracks.get("items").and_then(Value::as_array) else {
+                break;
+            };
+            if items.is_empty() {
+                break;
+            }
+            for it in items {
+                let data = it
+                    .pointer("/track/data")
+                    .or_else(|| it.get("track"));
+                if let Some(row) = data.and_then(parse_spotify_track_row) {
+                    tracks.push(row);
+                }
+            }
+            offset += items.len();
+        }
+
+        Ok(SpotifyPlaylistContent {
+            title: "Liked Songs".to_string(),
+            owner: "Spotify".to_string(),
+            artwork_url: String::new(),
+            tracks,
+        })
+    }
+
+    /// Fetches a connected Spotify playlist (or Liked Songs) and imports it into `db`
+    /// by matching tracks against YouTube Music via `InnerTubeClient`.
+    pub async fn import_playlist_to_db(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+        playlist_id: &str,
+        innertube: &InnerTubeClient,
+        db: &AppDatabase,
+    ) -> Result<ImportedPlaylistReport> {
+        let content = self
+            .fetch_playlist_content(sp_dc, remembered_secret, device_id, playlist_id)
+            .await?;
+        let page = content.into_link_page();
+        import_playlist_page(innertube, db, page).await
+    }
+}
+
+fn first_spotify_image(val: Option<&Value>) -> String {
+    val.and_then(|v| v.pointer("/items/0/sources/0/url"))
+        .or_else(|| val.and_then(|v| v.pointer("/0/url")))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn first_spotify_source(val: Option<&Value>) -> String {
+    val.and_then(|v| v.pointer("/0/url"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn parse_spotify_track_row(data: &Value) -> Option<SpotifyTrackRow> {
+    let title = data.get("name").and_then(Value::as_str)?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let artists: Vec<String> = data
+        .pointer("/artists/items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    a.pointer("/profile/name")
+                        .or_else(|| a.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let album_val = data.get("albumOfTrack").or_else(|| data.get("album"));
+    let album = album_val
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let artwork_url = album_val
+        .map(|a| {
+            let src = first_spotify_source(a.pointer("/coverArt/sources"));
+            if !src.is_empty() {
+                src
+            } else {
+                first_spotify_image(a.get("images"))
+            }
+        })
+        .unwrap_or_default();
+    let dur_ms = data
+        .pointer("/trackDuration/totalMilliseconds")
+        .or_else(|| data.pointer("/duration/totalMilliseconds"))
+        .or_else(|| data.get("duration_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    Some(SpotifyTrackRow {
+        title,
+        artist: artists.join(", "),
+        album,
+        artwork_url,
+        duration_secs: dur_ms / 1000,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_sp_dc_from_cookie_headers_and_table_rows() {
+        assert_eq!(clean_sp_dc("sp_dc=AQD123_abc; Path=/"), "AQD123_abc");
+        assert_eq!(clean_sp_dc("sp_dc\tAQD123_abc\t.spotify.com"), "AQD123_abc");
+        assert_eq!(
+            clean_sp_dc("  \"AQD%3D123\u{200B}\"  "),
+            "AQD=123"
+        );
+    }
+
+    #[test]
+    fn generates_rfc6238_sha1_totp() {
+        // RFC 6238 Appendix B test vector (20-byte ASCII key "12345678901234567890").
+        let key = b"12345678901234567890";
+        assert_eq!(generate_otp(key, 59), "287082");
+        assert_eq!(generate_otp(key, 1_111_111_109), "081804");
+    }
+
+    #[test]
+    fn parses_secret_dict_newest_first_and_roundtrips_stored() {
+        let json = r#"{"59":[123,105],"61":[44,55,47]}"#;
+        let list = parse_secret_dict(json);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].version, 61);
+        assert_eq!(list[1].version, 59);
+        let encoded = encode_stored_secret(&list[0]);
+        assert_eq!(decode_stored_secret(&encoded), Some(list[0].clone()));
+    }
+}

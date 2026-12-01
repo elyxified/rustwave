@@ -1,0 +1,19 @@
+[package]
+name = "lastwave-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+biquad.workspace = true
+cpal.workspace = true
+lastwave-core = { path = "../lastwave-core" }
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+symphonia.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+lastwave-innertube = { path = "../lastwave-innertube" }

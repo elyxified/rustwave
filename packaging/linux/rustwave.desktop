@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=RustWave
+GenericName=Music Player
+Comment=Pure-Rust music player with YouTube Music, synced lyrics, Last.fm, Spotify sp_dc, Jam & Noctalia integration
+Exec=rustwave
+Icon=rustwave
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=music;player;audio;streaming;youtube;lyrics;spotify;lastfm;jam;noctalia;
+StartupNotify=true
+StartupWMClass=rustwave

@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libsqlite3-dev \
+            libasound2-dev \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            desktop-file-utils \
+            appstream
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Validate desktop metadata
+        run: |
+          desktop-file-validate packaging/linux/rustwave.desktop
+          appstreamcli validate --no-net packaging/linux/app.rustwave.RustWave.metainfo.xml
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release --bin rustwave
+      - name: Package release archive
+        run: |
+          mkdir -p dist/rustwave-linux-x86_64/packaging/linux dist/rustwave-linux-x86_64/assets/icons dist/rustwave-linux-x86_64/assets/brand
+          cp target/release/rustwave dist/rustwave-linux-x86_64/
+          cp packaging/linux/* dist/rustwave-linux-x86_64/packaging/linux/
+          cp assets/icons/rustwave-*.png dist/rustwave-linux-x86_64/assets/icons/
+          cp assets/brand/rustwave-logo.png dist/rustwave-linux-x86_64/assets/brand/
+          tar -C dist -czf rustwave-linux-x86_64.tar.gz rustwave-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustwave-linux-x86_64
+          path: rustwave-linux-x86_64.tar.gz

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.rustwave.RustWave</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>RustWave</name>
+  <summary>Pure-Rust fork of LastWave Desktop for Linux</summary>
+  <description>
+    <p>
+      RustWave is a native, pure-Rust fork and rewrite of LastWave Desktop (Clash-Projects/LastWave-Desktop)
+      built with iced, symphonia, cpal, and biquad DSP.
+      It supports YouTube Music streaming, 10-band parametric EQ and AutoEQ profiles, multi-provider synced and
+      word/character karaoke lyrics, Spotify web sp_dc and playlist link import, Last.fm scrobbling, collaborative
+      Jam rooms, Discord Rich Presence, MPRIS2 desktop controls, and live Noctalia palette integration.
+    </p>
+  </description>
+  <launchable type="desktop-id">rustwave.desktop</launchable>
+  <provides>
+    <binary>rustwave</binary>
+  </provides>
+  <developer id="io.github.elyxified">
+    <name>elyxified (fork of LastWave-Desktop)</name>
+  </developer>
+  <url type="homepage">https://github.com/elyxified/rustwave</url>
+  <content_rating type="oars-1.1" />
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Player</category>
+    <category>Music</category>
+  </categories>
+</component>
