@@ -14,7 +14,7 @@ use lastwave_audio::{
 };
 use lastwave_core::{
     AppDatabase, AudioQualityTier, DownloadedTrack, MiniPlayerStyle, NavDestination,
-    NoctaliaLoad, NowPlayingStyle, PlayableTrack, Prefs, SettingsSection, ThemeVariant,
+    NoctaliaLoad, NowPlayingStyle, PlayableTrack, Prefs, SettingsSection, ThemeVariant, UiVibe,
     WavePalette, default_noctalia_fallback, detect_noctalia_source, load_noctalia_palette,
     primary_artist_name,
 };
@@ -340,8 +340,6 @@ pub(crate) enum SearchFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowTrackAction {
     Like,
-    Queue,
-    SaveFirst,
     Download,
 }
 
@@ -524,6 +522,7 @@ pub(crate) enum Message {
     ToggleTranslateLyrics,
     TranslationLangChanged(String),
     SelectTheme(ThemeVariant),
+    SelectUiVibe(UiVibe),
     ToggleDynamicAccent,
     ToggleWavyProgressBar,
     SelectNowPlayingStyle(NowPlayingStyle),
@@ -1083,6 +1082,7 @@ impl LastWaveApp {
 
     pub(crate) fn colors(&self) -> UiColors {
         let mut c: UiColors = self.colors_palette().into();
+        c.vibe = self.prefs.lw_ui_vibe;
         if self.prefs.lw_dynamic_accent && self.prefs.lw_theme_variant != ThemeVariant::Noctalia {
             if let Some(track) = &self.snap.current {
                 let hash = track.queue_key().bytes().fold(0u32, |acc, b| {
@@ -1804,14 +1804,6 @@ impl LastWaveApp {
                         self.toggle_like_track(&track);
                         Task::none()
                     }
-                    RowTrackAction::Queue => {
-                        self.queue_track_item(track);
-                        Task::none()
-                    }
-                    RowTrackAction::SaveFirst => {
-                        self.add_track_to_first_playlist(&track);
-                        Task::none()
-                    }
                     RowTrackAction::Download => self.download_track_item(track),
                 }
             }
@@ -2444,6 +2436,14 @@ impl LastWaveApp {
                 if variant == ThemeVariant::Noctalia {
                     self.noctalia_load = load_noctalia_palette();
                 }
+                self.top_fade_cache.clear();
+                self.bottom_fade_cache.clear();
+                self.eq_curve_cache.clear();
+                let _ = self.prefs.save_default();
+                Task::none()
+            }
+            Message::SelectUiVibe(vibe) => {
+                self.prefs.lw_ui_vibe = vibe;
                 self.top_fade_cache.clear();
                 self.bottom_fade_cache.clear();
                 self.eq_curve_cache.clear();

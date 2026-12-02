@@ -8,6 +8,14 @@ use crate::models::AudioQualityTier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum UiVibe {
+    #[default]
+    Sleek,
+    Glass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemeVariant {
     #[default]
     Graphite,
@@ -55,6 +63,7 @@ pub struct Prefs {
     pub lw_mini_style: MiniPlayerStyle,
     pub lw_now_playing_style: NowPlayingStyle,
     pub lw_theme_variant: ThemeVariant,
+    pub lw_ui_vibe: UiVibe,
     pub lw_ui_scale: f32,
 
     pub lw_autoplay_similar: bool,
@@ -128,6 +137,7 @@ impl Default for Prefs {
             lw_mini_style: MiniPlayerStyle::Lyrics,
             lw_now_playing_style: NowPlayingStyle::FullBleed,
             lw_theme_variant: ThemeVariant::Graphite,
+            lw_ui_vibe: UiVibe::Sleek,
             lw_ui_scale: 1.0,
             lw_autoplay_similar: true,
             lw_crossfade_enabled: false,
@@ -232,5 +242,25 @@ impl Prefs {
 
     pub fn lossless_tier(&self) -> AudioQualityTier {
         AudioQualityTier::from_code(self.lw_lossless_quality)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_vibe_defaults_to_sleek_and_roundtrips() {
+        let mut prefs = Prefs::default();
+        assert_eq!(prefs.lw_ui_vibe, UiVibe::Sleek);
+
+        prefs.lw_ui_vibe = UiVibe::Glass;
+        let json = serde_json::to_string(&prefs).unwrap();
+        let parsed: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.lw_ui_vibe, UiVibe::Glass);
+
+        // Missing field in older config files must deserialize cleanly to Sleek.
+        let legacy: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.lw_ui_vibe, UiVibe::Sleek);
     }
 }

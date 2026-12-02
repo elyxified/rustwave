@@ -46,6 +46,7 @@ pub enum IconKind {
     Home,
     Chart,
     Podcast,
+    MusicNote,
 }
 
 const SVG_PLAY: &[u8] =
@@ -129,6 +130,8 @@ const SVG_CHART: &[u8] =
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" d="M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z"/></svg>"##;
 const SVG_PODCAST: &[u8] =
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" d="M12 1a11 11 0 0 0-7.78 18.78l1.42-1.42A9 9 0 1 1 18.36 18.36l1.42 1.42A11 11 0 0 0 12 1zm0 5a6 6 0 0 0-4.24 10.24l1.42-1.42a4 4 0 1 1 5.64 0l1.42 1.42A6 6 0 0 0 12 6zm0 4a2 2 0 1 0 1.4 3.42L12 22h-2l.6-8.58A2 2 0 0 0 12 10z"/></svg>"##;
+const SVG_MUSIC_NOTE: &[u8] =
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" d="M12 3v10.55a4 4 0 1 0 2 3.45V7h5V3h-7z"/></svg>"##;
 
 fn cached_handle(kind: IconKind) -> svg::Handle {
     macro_rules! slot {
@@ -181,6 +184,7 @@ fn cached_handle(kind: IconKind) -> svg::Handle {
         IconKind::Home => slot!(SVG_HOME),
         IconKind::Chart => slot!(SVG_CHART),
         IconKind::Podcast => slot!(SVG_PODCAST),
+        IconKind::MusicNote => slot!(SVG_MUSIC_NOTE),
     }
 }
 

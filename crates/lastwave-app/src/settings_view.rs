@@ -6,14 +6,16 @@ use iced::{Alignment, Color, Element, Length};
 
 use lastwave_core::{
     AppDatabase, AudioQualityTier, MiniPlayerStyle, NowPlayingStyle, SettingsSection, ThemeVariant,
+    UiVibe,
     hex_label,
 };
 use lastwave_services::LyricsProviderId;
 
 use crate::icons::{IconKind, icon_label, ui_icon};
 use crate::theme::{
-    UiColors, box_style, color_from_hex, input_style, menu_style, nav_button_style,
-    pick_list_style, pill_button_style, resize_handle_style, scrollable_style, slider_style,
+    UiColors, box_style, chip_button_style, color_from_hex, input_style, menu_style,
+    nav_button_style, panel_style, pick_list_style, pill_button_style, resize_handle_style,
+    scrollable_style, slider_style,
     toggler_style,
 };
 use crate::{LastWaveApp, Message, ResizeTarget};
@@ -29,14 +31,14 @@ fn setting_card<'a>(
             text(title).size(15).color(c.text_primary),
             text(subtitle).size(11).color(c.text_tertiary),
             container(Space::new(Length::Fill, 1))
-                .style(move |_| box_style(c.outline_soft, Color::TRANSPARENT, 0.0)),
+                .style(move |_| box_style(Color { a: 0.22, ..c.outline_soft }, Color::TRANSPARENT, 0.0)),
             body,
         ]
         .spacing(10),
     )
     .width(Length::Fill)
     .padding(16)
-    .style(move |_| box_style(c.surface_raised, c.outline_soft, 12.0))
+    .style(panel_style(c, c.surface_raised, 14.0))
     .into()
 }
 
@@ -182,7 +184,7 @@ impl LastWaveApp {
             (SettingsSection::Downloads, "downloads quality tier storage directory folder embed synchronized lrc lyrics offline"),
             (SettingsSection::Library, "library local folders music scan hidden excluded tracks recommendation restore"),
             (SettingsSection::Lyrics, "lyrics word-by-word character-by-character karaoke sweep provider romanization translation language"),
-            (SettingsSection::Appearance, "appearance theme graphite amoled pearl noctalia material shell live sync dynamic accent wavy progress seekbar now playing mini player ui scale"),
+            (SettingsSection::Appearance, "appearance vibe style sleek minimal ambient glass theme graphite amoled pearl noctalia material shell live sync dynamic accent wavy progress seekbar now playing mini player ui scale"),
             (SettingsSection::LastFm, "last.fm scrobbling api key secret session disconnect"),
             (SettingsSection::Integrations, "integrations spotify sp_dc token cookie playlist liked discord rich presence mpris dbus media controls jam"),
             (SettingsSection::Sources, "sources streaming lossless quality addons manifest server url"),
@@ -746,6 +748,76 @@ impl LastWaveApp {
                 ));
             }
             SettingsSection::Appearance => {
+                let vibe_card_btn = |vibe: UiVibe,
+                                     icon: IconKind,
+                                     title: &'static str,
+                                     desc: &'static str|
+                 -> Element<'_, Message> {
+                    let active = self.prefs.lw_ui_vibe == vibe;
+                    let badge = if active { "ACTIVE" } else { "SELECT" };
+                    button(
+                        column![
+                            row![
+                                ui_icon(
+                                    icon,
+                                    16.0,
+                                    if active { c.accent } else { c.text_secondary },
+                                ),
+                                text(title)
+                                    .size(13)
+                                    .color(if active { c.text_primary } else { c.text_secondary }),
+                                horizontal_space(),
+                                container(
+                                    text(badge)
+                                        .size(9)
+                                        .color(if active { c.accent } else { c.text_tertiary }),
+                                )
+                                .padding([2, 7])
+                                .style(move |_| box_style(
+                                    if active {
+                                        iced::Color { a: 0.16, ..c.accent }
+                                    } else {
+                                        iced::Color { a: 0.35, ..c.surface_overlay }
+                                    },
+                                    iced::Color::TRANSPARENT,
+                                    999.0,
+                                )),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            text(desc).size(11).color(c.text_tertiary),
+                        ]
+                        .spacing(6),
+                    )
+                    .padding([12, 14])
+                    .width(Length::FillPortion(1))
+                    .style(chip_button_style(c, active))
+                    .on_press(Message::SelectUiVibe(vibe))
+                    .into()
+                };
+
+                col = col.push(setting_card(
+                    c,
+                    "Interface Style (UI Vibe)",
+                    "Switch anytime between crisp opaque surfaces and frosted ambient glass",
+                    row![
+                        vibe_card_btn(
+                            UiVibe::Sleek,
+                            IconKind::Sliders,
+                            "Sleek Minimal",
+                            "Solid tiered surfaces, whisper-thin hairlines, high focus.",
+                        ),
+                        vibe_card_btn(
+                            UiVibe::Glass,
+                            IconKind::Sparkles,
+                            "Ambient Glass",
+                            "Translucent tinted panels over a subtle accent nebula.",
+                        ),
+                    ]
+                    .spacing(10)
+                    .into(),
+                ));
+
                 let noctalia_src = self
                     .noctalia_load
                     .as_ref()
@@ -844,7 +916,7 @@ impl LastWaveApp {
                         )
                         .padding(10)
                         .width(Length::Fill)
-                        .style(move |_| box_style(c.surface, c.outline_soft, 8.0)),
+                        .style(panel_style(c, c.surface, 10.0)),
                         toggle_row(
                             c,
                             "Dynamic accent from active track (ignored in Noctalia mode)",
