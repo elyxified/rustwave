@@ -8,6 +8,10 @@ license.workspace = true
 name = "rustwave"
 path = "src/main.rs"
 
+[features]
+default = []
+software = ["iced/tiny-skia"]
+
 [dependencies]
 anyhow.workspace = true
 iced.workspace = true

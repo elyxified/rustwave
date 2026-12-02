@@ -1,14 +1,12 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 use regex::Regex;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use lastwave_core::{AppDatabase, PlayableTrack};
+use lastwave_core::{AppDatabase, PlayableTrack, shared_http_client};
 use lastwave_innertube::{InnerTubeClient, score_track_candidate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,13 +75,6 @@ static APPLE_SCHEMA_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TITLE_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
-static LINK_IMPORT_HTTP: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(4)
-        .build()
-        .unwrap_or_else(|_| Client::new())
-});
 
 const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -305,7 +296,7 @@ pub async fn fetch_spotify_playlist(url_or_id: &str) -> Result<PlaylistLinkPage>
     if url_or_id.trim().to_uppercase().starts_with("RD") {
         bail!("Mixes and radio cannot be imported. Paste a playlist link instead.");
     }
-    let http = &*LINK_IMPORT_HTTP;
+    let http = shared_http_client();
 
     let mut id = extract_playlist_id(url_or_id, PlaylistLinkSource::Spotify);
     if id.is_none() && url_or_id.to_lowercase().contains("spotify.link") {
@@ -351,7 +342,7 @@ pub async fn fetch_apple_playlist(url_or_id: &str) -> Result<PlaylistLinkPage> {
         bail!("That does not look like a public Apple Music playlist link.");
     };
 
-    let http = &*LINK_IMPORT_HTTP;
+    let http = shared_http_client();
     let html = http
         .get(&target)
         .header("User-Agent", DESKTOP_UA)

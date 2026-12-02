@@ -1,23 +1,13 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
-use reqwest::Client;
 
-use lastwave_core::{AppDatabase, DownloadedTrack, PlayableTrack};
-
-static LIB_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(4)
-        .build()
-        .unwrap_or_else(|_| Client::new())
-});
+use lastwave_core::{AppDatabase, DownloadedTrack, PlayableTrack, shared_http_client};
 
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "m4a", "opus", "ogg", "wav", "aac"];
 
@@ -99,7 +89,9 @@ pub async fn download_track_to_disk(
     let safe_title = sanitize_filename(&track.title);
     let file_path: PathBuf = dest_dir.join(format!("{safe_artist} - {safe_title}.{ext}"));
 
-    let mut req = LIB_HTTP_CLIENT.get(stream_url);
+    let mut req = shared_http_client()
+        .get(stream_url)
+        .timeout(Duration::from_secs(60));
     for (k, v) in headers {
         req = req.header(k, v);
     }

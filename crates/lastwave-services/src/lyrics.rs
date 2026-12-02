@@ -1044,8 +1044,6 @@ pub fn is_better_candidate(new_res: &LyricsResult, cur: &LyricsResult, query_tit
 
 // -- Orchestrator with Staggered Multi-Provider Race --------------------------
 
-const DESKTOP_UA: &str = "LastWave-Desktop/1.0 (https://github.com/clash-projects/lastwave-desktop)";
-
 #[derive(Clone)]
 pub struct LyricsRepository {
     http: Client,
@@ -1055,13 +1053,8 @@ pub struct LyricsRepository {
 
 impl LyricsRepository {
     pub fn new(db: Option<AppDatabase>) -> Self {
-        let http = Client::builder()
-            .user_agent(DESKTOP_UA)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| Client::new());
         Self {
-            http,
+            http: lastwave_core::shared_http_client().clone(),
             db,
             mxm_token: Arc::new(Mutex::new(None)),
         }

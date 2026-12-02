@@ -22,7 +22,7 @@ directories = "5.0"
 flate2 = "1.1"
 hex = "0.4"
 hmac = "0.12"
-iced = { version = "0.13", features = ["tokio", "image", "svg", "canvas", "advanced"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "tokio", "image-without-codecs", "svg", "canvas"] }
 image = { version = "0.24", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 lofty = "0.21"
 md-5 = "0.10"
@@ -50,7 +50,11 @@ webpki-roots = "1.0"
 zbus = { version = "5.3", default-features = false, features = ["tokio"] }
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[profile.release.package.lastwave-audio]
+opt-level = 3

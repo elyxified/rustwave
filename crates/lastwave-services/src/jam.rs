@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -528,14 +528,13 @@ impl JamClient {
         u.set_path("/rooms");
         u.set_query(None);
 
-        static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .pool_max_idle_per_host(2)
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        });
-        let json: Value = HTTP_CLIENT.get(u.as_str()).send().await?.json().await?;
+        let json: Value = lastwave_core::shared_http_client()
+            .get(u.as_str())
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?
+            .json()
+            .await?;
         let mut out = HashMap::new();
         if let Some(arr) = json.get("rooms").and_then(Value::as_array) {
             for r in arr {

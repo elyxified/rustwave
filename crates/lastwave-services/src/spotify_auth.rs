@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use hmac::{Hmac, Mac};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::Sha1;
 
-use lastwave_core::AppDatabase;
+use lastwave_core::{AppDatabase, shared_http_client};
 use lastwave_innertube::InnerTubeClient;
 
 use crate::playlist_import::{
@@ -46,14 +46,6 @@ const KNOWN_LIKED_HASH: &str = "087278b20b743578a6262c2b0b4bcd20d879c503cc359a22
 const MIN_PERSONAL_TOKEN_LEN: usize = 100;
 const TOKEN_GRACE_MS: u64 = 60_000;
 const MAX_SECRET_ATTEMPTS: usize = 4;
-
-static SPOTIFY_HTTP: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
-        .timeout(Duration::from_secs(15))
-        .pool_max_idle_per_host(4)
-        .build()
-        .unwrap_or_else(|_| Client::new())
-});
 
 static SPDC_KV_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"sp_dc\s*=\s*([^;\s]+)").unwrap());
@@ -387,7 +379,7 @@ impl Default for SpotifyAuth {
 impl SpotifyAuth {
     pub fn new() -> Self {
         Self {
-            http: SPOTIFY_HTTP.clone(),
+            http: shared_http_client().clone(),
             cache: Arc::new(Mutex::new(AuthCache::default())),
         }
     }

@@ -1,5 +1,4 @@
 use anyhow::Result;
-use reqwest::Client;
 use roxmltree::Document;
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +22,7 @@ pub struct PodcastFeed {
 }
 
 pub async fn fetch_podcast_feed(feed_url: &str) -> Result<PodcastFeed> {
-    let xml = Client::new()
+    let xml = lastwave_core::shared_http_client()
         .get(feed_url)
         .send()
         .await?

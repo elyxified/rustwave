@@ -293,6 +293,7 @@ pub struct AudioEngine {
     generation: Arc<AtomicU64>,
     active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     active_http_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    preferred_device_name: Arc<Mutex<Option<String>>>,
     _stream_holder: Arc<Mutex<Option<SendStream>>>,
 }
 
@@ -336,9 +337,10 @@ impl AudioEngine {
         let generation = Arc::new(AtomicU64::new(0));
         let active_cancel = Arc::new(Mutex::new(None));
         let active_http_cancel = Arc::new(Mutex::new(None));
+        let preferred_device_name = Arc::new(Mutex::new(None));
         let stream_holder = Arc::new(Mutex::new(None));
 
-        let engine = Self {
+        Self {
             snapshot,
             shared,
             shuffle,
@@ -351,10 +353,39 @@ impl AudioEngine {
             generation,
             active_cancel,
             active_http_cancel,
+            preferred_device_name,
             _stream_holder: stream_holder,
+        }
+    }
+
+    pub fn set_preferred_output_device(&self, name: Option<&str>) {
+        let target = name.filter(|s| !s.is_empty()).map(str::to_string);
+        *self.preferred_device_name.lock() = target.clone();
+        if self._stream_holder.lock().is_some() {
+            self.ensure_output_stream(target.as_deref());
+        }
+    }
+
+    pub fn ensure_stream_if_needed(&self) {
+        if self._stream_holder.lock().is_some() {
+            return;
+        }
+        let pref = self.preferred_device_name.lock().clone();
+        self.ensure_output_stream(pref.as_deref());
+    }
+
+    pub fn release_idle_output_stream(&self) -> bool {
+        if self.playing_flag.load(Ordering::Relaxed) {
+            return false;
+        }
+        let released = {
+            let mut holder = self._stream_holder.lock();
+            holder.take().is_some()
         };
-        engine.ensure_output_stream(None);
-        engine
+        if released {
+            trim_heap_after_drop();
+        }
+        released
     }
 
     #[inline]
@@ -855,6 +886,7 @@ impl AudioEngine {
         pcm: Arc<StreamingPcm>,
         quality_badge: String,
     ) {
+        self.ensure_stream_if_needed();
         let (sr, ch, bd, dur) = {
             let d = pcm.inner.lock();
             (d.sample_rate, d.channels, d.bit_depth, d.duration_ms)
@@ -912,8 +944,10 @@ impl AudioEngine {
     }
 
     pub fn play(&self) {
-        let mut sh = self.shared.lock();
-        if sh.audio.is_some() {
+        let has_audio = self.shared.lock().audio.is_some();
+        if has_audio {
+            self.ensure_stream_if_needed();
+            let mut sh = self.shared.lock();
             sh.is_playing = true;
             self.playing_flag.store(true, Ordering::Relaxed);
             self.snapshot.lock().is_playing = true;
@@ -1075,6 +1109,8 @@ impl AudioEngine {
     }
 
     pub fn ensure_output_stream(&self, preferred_device_name: Option<&str>) {
+        *self.preferred_device_name.lock() =
+            preferred_device_name.filter(|s| !s.is_empty()).map(str::to_string);
         let host = cpal::default_host();
         let device = preferred_device_name
             .and_then(|target| {

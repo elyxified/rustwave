@@ -16,12 +16,8 @@ pub struct LastFmClient {
 
 impl LastFmClient {
     pub fn new(api_key: impl Into<String>, api_secret: impl Into<String>) -> Self {
-        let http = Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
-            .unwrap_or_else(|_| Client::new());
         Self {
-            http,
+            http: lastwave_core::shared_http_client().clone(),
             api_key: api_key.into(),
             api_secret: api_secret.into(),
         }

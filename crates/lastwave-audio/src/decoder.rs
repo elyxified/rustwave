@@ -3,17 +3,8 @@ use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-
-static STREAM_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(4)
-        .tcp_nodelay(true)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-});
 
 use anyhow::{Context, Result};
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer, SignalSpec};
@@ -547,7 +538,7 @@ pub async fn stream_http_chunks(
     headers: HashMap<String, String>,
     writer: Arc<ProgressiveByteWriter>,
 ) -> Result<()> {
-    let client = &*STREAM_HTTP_CLIENT;
+    let client = lastwave_core::shared_http_client();
 
     let chunk_size: u64 = 1024 * 1024;
     let mut offset: u64 = 0;

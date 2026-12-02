@@ -16,7 +16,7 @@ use lastwave_core::{
     AppDatabase, AudioQualityTier, DownloadedTrack, MiniPlayerStyle, NavDestination,
     NoctaliaLoad, NowPlayingStyle, PlayableTrack, Prefs, SettingsSection, ThemeVariant, UiVibe,
     WavePalette, default_noctalia_fallback, detect_noctalia_source, load_noctalia_palette,
-    primary_artist_name,
+    primary_artist_name, shared_http_client,
 };
 use lastwave_core::database::{LocalStatsSummary, SavedPlaylist};
 use lastwave_innertube::{
@@ -149,15 +149,16 @@ fn mpris_command_stream() -> impl iced::futures::Stream<Item = MprisCommand> {
     })
 }
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/rustwave-logo.png");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/rustwave-64.png");
 
 struct LeanTokioExecutor(tokio::runtime::Runtime);
 
 impl iced::Executor for LeanTokioExecutor {
     fn new() -> Result<Self, std::io::Error> {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(3)
-            .max_blocking_threads(6)
+            .worker_threads(2)
+            .max_blocking_threads(3)
+            .thread_stack_size(512 * 1024)
             .thread_name("rw-io")
             .enable_all()
             .build()
@@ -262,7 +263,11 @@ fn launch_app() -> iced::Result {
         _ => iced::window::Position::Default,
     };
 
-    let icon = iced::window::icon::from_file_data(APP_ICON_PNG, None).ok();
+    let icon = image::load_from_memory(APP_ICON_PNG).ok().and_then(|img| {
+        let rgba = img.to_rgba8();
+        let (w, h) = (rgba.width(), rgba.height());
+        iced::window::icon::from_rgba(rgba.into_raw(), w, h).ok()
+    });
     #[cfg(target_os = "linux")]
     let platform_specific = iced::window::settings::PlatformSpecific {
         application_id: "rustwave".to_string(),
@@ -662,7 +667,6 @@ pub(crate) struct LastWaveApp {
     pub artwork_cache: HashMap<String, iced_image::Handle>,
     pub artwork_order: VecDeque<String>,
     pub artwork_inflight: std::collections::HashSet<String>,
-    pub artwork_http: reqwest::Client,
     pub audio_meta_version: u64,
     pub jam_version: u64,
     pub stream_retried_for_current: bool,
@@ -742,6 +746,8 @@ pub(crate) struct LastWaveApp {
     pub last_scrobbled_key: String,
     pub pre_mute_volume: f32,
     pub anim_phase: f32,
+    pub idle_paused_since: Option<Instant>,
+    pub idle_trimmed: bool,
 }
 
 impl LastWaveApp {
@@ -766,7 +772,7 @@ impl LastWaveApp {
         audio.set_bit_perfect(prefs.lw_bit_perfect);
         audio.set_speed(prefs.lw_playback_speed);
         if !prefs.lw_audio_device_id.is_empty() {
-            audio.ensure_output_stream(Some(&prefs.lw_audio_device_id));
+            audio.set_preferred_output_device(Some(&prefs.lw_audio_device_id));
         }
 
         let mut mpris_sub_gen = 0_u64;
@@ -812,11 +818,6 @@ impl LastWaveApp {
         let discord = DiscordPresenceHandle::spawn_default();
         let spotify_auth = SpotifyAuth::new();
         let spotify_web = SpotifyWebApi::new(spotify_auth.clone());
-        let artwork_http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .pool_max_idle_per_host(6)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         let mut persisted_session = db
             .load_playback_session()
             .and_then(|raw| serde_json::from_str::<PersistedSessionState>(&raw).ok())
@@ -940,7 +941,6 @@ impl LastWaveApp {
             artwork_cache: HashMap::new(),
             artwork_order: VecDeque::new(),
             artwork_inflight: std::collections::HashSet::new(),
-            artwork_http,
             audio_meta_version,
             jam_version: 0,
             stream_retried_for_current: false,
@@ -1015,6 +1015,8 @@ impl LastWaveApp {
             last_scrobbled_key: String::new(),
             pre_mute_volume,
             anim_phase: 0.0,
+            idle_paused_since: Some(Instant::now()),
+            idle_trimmed: false,
         };
 
         let mut app = app;
@@ -1031,14 +1033,6 @@ impl LastWaveApp {
                         .unwrap_or_default()
                 },
                 Message::LocalTracksLoaded,
-            ),
-            Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(enumerate_output_devices)
-                        .await
-                        .unwrap_or_default()
-                },
-                Message::OutputDevicesLoaded,
             ),
         ];
         if let Some(cur) = app.snap.current.clone() {
@@ -1121,7 +1115,7 @@ impl LastWaveApp {
         {
             400
         } else {
-            1500
+            2500
         };
         let tick = iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick);
         let events = iced::event::listen_with(|event, _status, _id| match event {
@@ -1229,6 +1223,27 @@ impl LastWaveApp {
                             }
                         }
                         self.status_banner = Some(format!("Audio playback error: {err}"));
+                    }
+                }
+                if self.snap.is_playing || self.snap.is_loading {
+                    self.idle_paused_since = None;
+                    self.idle_trimmed = false;
+                } else {
+                    let idle_since = *self.idle_paused_since.get_or_insert_with(Instant::now);
+                    if !self.idle_trimmed && idle_since.elapsed() >= Duration::from_secs(8) {
+                        self.idle_trimmed = true;
+                        self.audio.release_idle_output_stream();
+                        while self.artwork_cache.len() > 24 {
+                            if let Some(oldest) = self.artwork_order.pop_front() {
+                                self.artwork_cache.remove(&oldest);
+                            } else {
+                                break;
+                            }
+                        }
+                        self.top_fade_cache.clear();
+                        self.bottom_fade_cache.clear();
+                        self.eq_curve_cache.clear();
+                        trim_glibc_heap();
                     }
                 }
                 self.sync_discord_presence();
@@ -1560,6 +1575,19 @@ impl LastWaveApp {
                 } else if dest == NavDestination::Settings {
                     self.cache_stats = self.db.snapshot_cache_stats();
                     self.exclusion_rows = self.db.load_exclusions();
+                    if self.output_devices.is_empty() {
+                        return Task::batch([
+                            scroll_reset,
+                            Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(enumerate_output_devices)
+                                        .await
+                                        .unwrap_or_default()
+                                },
+                                Message::OutputDevicesLoaded,
+                            ),
+                        ]);
+                    }
                 } else if dest == NavDestination::Jam {
                     return Task::batch([scroll_reset, self.fetch_jam_counts_task()]);
                 } else if dest == NavDestination::Playlists
@@ -2171,7 +2199,7 @@ impl LastWaveApp {
                         self.artwork_order.push_back(url.clone());
                     }
                     self.artwork_cache.insert(url, handle);
-                    while self.artwork_cache.len() > 18 {
+                    while self.artwork_cache.len() > 48 {
                         if let Some(oldest) = self.artwork_order.pop_front() {
                             self.artwork_cache.remove(&oldest);
                         } else {
@@ -2249,8 +2277,11 @@ impl LastWaveApp {
             }
             Message::SelectOutputDevice(dev_id) => {
                 self.prefs.lw_audio_device_id = dev_id.clone();
-                self.audio
-                    .ensure_output_stream(if dev_id.is_empty() { None } else { Some(&dev_id) });
+                self.audio.set_preferred_output_device(if dev_id.is_empty() {
+                    None
+                } else {
+                    Some(&dev_id)
+                });
                 self.snap = self.audio.snapshot();
                 let _ = self.prefs.save_default();
                 Task::none()
@@ -3453,10 +3484,15 @@ impl LastWaveApp {
         self.artwork_inflight.insert(u.clone());
         let key = u.clone();
         let fetch_url = compact_artwork_url(&u);
-        let http = self.artwork_http.clone();
+        let http = shared_http_client().clone();
         Some(Task::perform(
             async move {
-                let raw_bytes = match http.get(&fetch_url).send().await {
+                let raw_bytes = match http
+                    .get(&fetch_url)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                {
                     Ok(resp) if resp.status().is_success() => {
                         resp.bytes().await.ok().map(|b| b.to_vec())
                     }
@@ -4055,8 +4091,8 @@ fn compact_artwork_url(url: &str) -> String {
 fn downscale_artwork(bytes: Vec<u8>) -> ArtworkPayload {
     if let Ok(img) = image::load_from_memory(&bytes) {
         let (w, h) = (img.width(), img.height());
-        let resized = if w > 256 || h > 256 {
-            img.thumbnail(256, 256)
+        let resized = if w > 160 || h > 160 {
+            img.thumbnail(160, 160)
         } else {
             img
         };

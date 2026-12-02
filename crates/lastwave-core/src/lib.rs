@@ -1,5 +1,6 @@
 pub mod artist_parser;
 pub mod database;
+pub mod http;
 pub mod models;
 pub mod noctalia;
 pub mod prefs;
@@ -13,6 +14,7 @@ pub use database::{
     AppDatabase, LocalPlayEntry, LocalStatsSummary, PodcastProgressRow, SavedPlaylist,
     StreamCacheEntry,
 };
+pub use http::shared_http_client;
 pub use models::{
     AudioQualityTier, DownloadedTrack, MusicVideoStream, NavDestination, PlayableTrack, RepeatMode,
     ResolvedStream, ResolvedStreamCache, SettingsSection,

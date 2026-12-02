@@ -27,7 +27,7 @@ pub struct AddonClient {
 impl AddonClient {
     pub fn new(roots: Vec<String>, secret: impl Into<String>) -> Self {
         Self {
-            http: Client::new(),
+            http: lastwave_core::shared_http_client().clone(),
             roots,
             secret: secret.into(),
         }
