@@ -115,10 +115,27 @@ Installs under `/usr/local/bin/rustwave` and `/usr/local/share/...`.
 cargo run --release --bin rustwave
 ```
 
-#### Uninstall
+#### Update RustWave (keeps playlists, settings & Spotify session)
+Run inside your cloned `rustwave` directory (close and reopen RustWave afterward so the new binary loads):
+
 ```bash
-./packaging/linux/uninstall.sh        # or with sudo --system for system install
+# For normal --user installs (~/.local):
+cd ~/rustwave && git pull && chmod +x packaging/linux/install.sh packaging/linux/uninstall.sh && ./packaging/linux/install.sh
+
+# For system-wide --system installs (/usr/local):
+cd ~/rustwave && git pull && chmod +x packaging/linux/install.sh packaging/linux/uninstall.sh && sudo ./packaging/linux/install.sh --system
 ```
+
+#### Uninstall
+From inside your cloned `rustwave` directory:
+```bash
+cd ~/rustwave && ./packaging/linux/uninstall.sh        # or with sudo --system for system install
+```
+Or, if you deleted the cloned folder (`--user` install):
+```bash
+rm -f ~/.local/bin/rustwave ~/.local/share/applications/rustwave.desktop ~/.local/share/metainfo/app.rustwave.RustWave.metainfo.xml ~/.local/share/icons/hicolor/*/apps/rustwave.png
+```
+*(Add `rm -rf ~/.local/share/rustwave` if you also want to erase saved settings, database, and cache.)*
 
 ---
 
