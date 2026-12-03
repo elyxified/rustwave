@@ -196,7 +196,10 @@ fn tune_glibc_arenas() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn tune_glibc_arenas() {}
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(feature = "mimalloc")]
+system_mimalloc::use_mimalloc!();
+
+#[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
 fn trim_glibc_heap() {
     unsafe extern "C" {
         fn malloc_trim(pad: usize) -> i32;
@@ -206,7 +209,17 @@ fn trim_glibc_heap() {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(feature = "mimalloc")]
+fn trim_glibc_heap() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    unsafe {
+        mi_collect(true);
+    }
+}
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), feature = "mimalloc")))]
 fn trim_glibc_heap() {}
 
 /// Prunes hundreds of unused/archaic system script fonts from `cosmic_text`'s `fontdb`
@@ -752,6 +765,7 @@ pub(crate) struct LastWaveApp {
     pub window_geom_dirty_at: Option<Instant>,
     pub prefs_dirty_at: Option<Instant>,
     pub last_session_saved_at: Instant,
+    pub last_discord_sync_at: Instant,
     pub command_palette_open: bool,
     pub command_query: String,
 
@@ -1062,6 +1076,7 @@ impl LastWaveApp {
             window_geom_dirty_at: None,
             prefs_dirty_at: None,
             last_session_saved_at: Instant::now(),
+            last_discord_sync_at: Instant::now(),
             command_palette_open: false,
             command_query: String::new(),
             home_shelves: Vec::new(),
@@ -1288,21 +1303,35 @@ impl LastWaveApp {
                 || self.right_panel == RightPanelKind::Canvas
                 || self.nav == NavDestination::NowPlaying
                 || (self.prefs.lw_wavy_progress_bar && self.snap.duration_ms > 0));
-        let tick_ms = if active_anim {
-            65
-        } else if self.snap.is_playing || self.snap.is_loading {
-            180
-        } else if self.jam_snap.phase == JamPhase::Active {
-            250
-        } else if self.playlist_importing
+        let needs_idle_tick = self.snap.is_playing
+            || self.snap.is_loading
+            || self.jam_snap.phase == JamPhase::Active
+            || self.playlist_importing
             || self.window_geom_dirty_at.is_some()
             || self.prefs_dirty_at.is_some()
-        {
-            400
+            || self.lyrics_loading
+            || self.lyrics_scroll_target_y.is_some()
+            || !self.idle_trimmed
+            || self.prefs.lw_theme_variant == ThemeVariant::Noctalia;
+        let tick = if !needs_idle_tick {
+            None
         } else {
-            2500
+            let tick_ms = if active_anim {
+                65
+            } else if self.snap.is_playing || self.snap.is_loading {
+                180
+            } else if self.jam_snap.phase == JamPhase::Active {
+                250
+            } else if self.playlist_importing
+                || self.window_geom_dirty_at.is_some()
+                || self.prefs_dirty_at.is_some()
+            {
+                400
+            } else {
+                2500
+            };
+            Some(iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick))
         };
-        let tick = iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick);
         let events = iced::event::listen_with(|event, status, _id| match event {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                 store_cursor_pos(position);
@@ -1442,35 +1471,46 @@ impl LastWaveApp {
             }
             _ => None,
         });
-        if self.prefs.lw_mpris_enabled && self.mpris_sub_gen > 0 {
-            let mpris = Subscription::run(mpris_command_stream)
-                .with(self.mpris_sub_gen)
-                .map(|(_, cmd)| Message::MprisCmd(cmd));
-            Subscription::batch([tick, mpris, events])
+        let mpris_sub = if self.prefs.lw_mpris_enabled && self.mpris_sub_gen > 0 {
+            Some(
+                Subscription::run(mpris_command_stream)
+                    .with(self.mpris_sub_gen)
+                    .map(|(_, cmd)| Message::MprisCmd(cmd)),
+            )
         } else {
-            Subscription::batch([tick, events])
+            None
+        };
+        let mut subs = Vec::with_capacity(3);
+        if let Some(t) = tick {
+            subs.push(t);
         }
+        if let Some(m) = mpris_sub {
+            subs.push(m);
+        }
+        subs.push(events);
+        Subscription::batch(subs)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
                 let prev_ver = self.audio_meta_version;
+                let prev_playing = self.snap.is_playing;
                 self.audio
                     .poll_snapshot(&mut self.snap, &mut self.audio_meta_version);
                 if prev_ver != self.audio_meta_version {
                     self.sync_snap_queue();
                 }
-                if let Some((ref key, target_ms)) = self.pending_resume_ms.clone() {
-                    if self.audio.has_loaded_audio()
+                let resume_ready = self.pending_resume_ms.as_ref().is_some_and(|(key, _)| {
+                    self.audio.has_loaded_audio()
                         && self
                             .snap
                             .current
                             .as_ref()
-                            .map(|cur| cur.queue_key() == *key)
-                            .unwrap_or(false)
-                    {
-                        self.pending_resume_ms = None;
+                            .is_some_and(|cur| cur.queue_key() == *key)
+                });
+                if resume_ready {
+                    if let Some((_, target_ms)) = self.pending_resume_ms.take() {
                         if target_ms > 800 {
                             self.audio.seek_ms(target_ms);
                             self.snap = self.audio.snapshot();
@@ -1493,7 +1533,7 @@ impl LastWaveApp {
                 if self.snap.is_playing
                     && self.last_session_saved_at.elapsed() >= Duration::from_secs(12)
                 {
-                    self.persist_session_now();
+                    self.persist_session_async();
                 }
                 if self.snap.is_playing {
                     self.anim_phase = (self.anim_phase + 0.22) % std::f32::consts::TAU;
@@ -1534,7 +1574,13 @@ impl LastWaveApp {
                         trim_glibc_heap();
                     }
                 }
-                self.sync_discord_presence();
+                if prev_ver != self.audio_meta_version
+                    || prev_playing != self.snap.is_playing
+                    || self.last_discord_sync_at.elapsed() >= Duration::from_secs(2)
+                {
+                    self.last_discord_sync_at = Instant::now();
+                    self.sync_discord_presence();
+                }
                 if self.audio.take_track_finished() {
                     return self.advance_next_track();
                 }
@@ -1543,39 +1589,41 @@ impl LastWaveApp {
                 if let Some(jt) = self.tick_jam_sync() {
                     tick_tasks.push(jt);
                 }
-                if let Some(track) = self.snap.current.clone() {
-                    let key = track.queue_key();
-                    if self.snap.position_ms > 15_000 && self.last_scrobbled_key != key {
-                        self.last_scrobbled_key = key.clone();
-                        self.db.record_local_play(
-                            &track.title,
-                            &track.artist,
-                            &track.album,
-                            self.snap.duration_ms as i64,
-                        );
-                        self.stats = self.db.get_local_stats_summary(None);
-                        if self.prefs.lw_scrobbling_enabled && self.prefs.is_authenticated() {
-                            let client = self.lastfm_client.clone();
-                            let sk = self.prefs.lw_sessionkey.clone();
-                            let t = track.clone();
-                            let ts = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs() as i64)
-                                .unwrap_or(0);
-                            tokio::spawn(async move {
-                                let _ = client
-                                    .scrobble(&sk, &t.artist, &t.title, &t.album, ts)
-                                    .await;
-                            });
-                        }
-                        if self.prefs.lw_lb_scrobbling_enabled
-                            && self.prefs.is_listenbrainz_connected()
-                        {
-                            let ts = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs() as i64)
-                                .unwrap_or(0);
-                            tick_tasks.push(self.submit_lb_scrobble_task(&track, ts));
+                if self.snap.position_ms > 15_000 {
+                    if let Some(track) = self.snap.current.as_ref() {
+                        let key = track.queue_key();
+                        if self.last_scrobbled_key != key {
+                            self.last_scrobbled_key = key;
+                            self.db.record_local_play(
+                                &track.title,
+                                &track.artist,
+                                &track.album,
+                                self.snap.duration_ms as i64,
+                            );
+                            self.stats = self.db.get_local_stats_summary(None);
+                            if self.prefs.lw_scrobbling_enabled && self.prefs.is_authenticated() {
+                                let client = self.lastfm_client.clone();
+                                let sk = self.prefs.lw_sessionkey.clone();
+                                let t = track.clone();
+                                let ts = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                tokio::spawn(async move {
+                                    let _ = client
+                                        .scrobble(&sk, &t.artist, &t.title, &t.album, ts)
+                                        .await;
+                                });
+                            }
+                            if self.prefs.lw_lb_scrobbling_enabled
+                                && self.prefs.is_listenbrainz_connected()
+                            {
+                                let ts = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                tick_tasks.push(self.submit_lb_scrobble_task(track, ts));
+                            }
                         }
                     }
                 }
@@ -4159,7 +4207,7 @@ impl LastWaveApp {
         self.persist_session_now();
     }
 
-    fn persist_session_now(&mut self) {
+    fn build_persisted_session_state(&self) -> PersistedSessionState {
         let mut queue = self.snap.queue.clone();
         let mut queue_index = self.snap.queue_index;
         if queue.len() > 200 {
@@ -4168,7 +4216,7 @@ impl LastWaveApp {
             queue = queue[start..end].to_vec();
             queue_index = queue_index.saturating_sub(start);
         }
-        let state = PersistedSessionState {
+        PersistedSessionState {
             nav: self.nav,
             right_panel: self.right_panel,
             settings_section: self.settings_section,
@@ -4177,11 +4225,27 @@ impl LastWaveApp {
             queue_index,
             position_ms: self.snap.position_ms,
             duration_ms: self.snap.duration_ms,
-        };
+        }
+    }
+
+    fn persist_session_now(&mut self) {
+        let state = self.build_persisted_session_state();
         if let Ok(json) = serde_json::to_string(&state) {
             self.db.save_playback_session(&json);
         }
         self.last_session_saved_at = Instant::now();
+    }
+
+    /// Offloads JSON serialization and SQLite write off the UI thread during periodic ticks.
+    fn persist_session_async(&mut self) {
+        let state = self.build_persisted_session_state();
+        let db = self.db.clone();
+        self.last_session_saved_at = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(json) = serde_json::to_string(&state) {
+                db.save_playback_session(&json);
+            }
+        });
     }
 
     fn save_session_and_window(&mut self) {

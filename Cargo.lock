@@ -2137,6 +2137,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "system-mimalloc",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4368,6 +4369,12 @@ checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "system-mimalloc"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faad42c53cd143b93116071796b34ce3cde598ff0b3b15bfdf9bcea05d9d1562"
 
 [[package]]
 name = "tempfile"

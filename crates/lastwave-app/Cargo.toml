@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 software = ["iced/tiny-skia"]
+mimalloc = ["dep:system-mimalloc"]
 
 [dependencies]
 anyhow.workspace = true
@@ -24,6 +25,7 @@ parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+system-mimalloc = { version = "1.0.1", optional = true }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

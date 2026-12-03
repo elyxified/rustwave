@@ -271,6 +271,17 @@ impl canvas::Program<Message> for AudioVisualizerCanvas {
             0.08
         };
 
+        if !self.is_playing {
+            let h = (0.08 * max_h).max(4.0);
+            let y = bounds.height - h;
+            for i in 0..bars {
+                let x = (i as f32) * (bar_w + gap);
+                let bar = Path::rounded_rectangle(Point::new(x, y), iced::Size::new(bar_w, h), 3.0.into());
+                frame.fill(&bar, self.accent_dim);
+            }
+            return vec![frame.into_geometry()];
+        }
+
         for i in 0..bars {
             let fi = i as f32;
             let wave = ((self.phase * (1.1 + (i % 5) as f32 * 0.25) + fi * 0.55).sin() * 0.5 + 0.5)
