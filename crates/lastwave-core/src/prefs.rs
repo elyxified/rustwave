@@ -118,6 +118,11 @@ pub struct Prefs {
     pub lw_spotify_otp_secret: String,
     pub lw_spotify_device_id: String,
 
+    pub lw_lb_token: String,
+    pub lw_lb_user: String,
+    pub lw_lb_server: String,
+    pub lw_lb_scrobbling_enabled: bool,
+
     pub lw_volume: f32,
 }
 
@@ -184,6 +189,10 @@ impl Default for Prefs {
             lw_spotify_sp_dc: String::new(),
             lw_spotify_otp_secret: String::new(),
             lw_spotify_device_id: String::new(),
+            lw_lb_token: String::new(),
+            lw_lb_user: String::new(),
+            lw_lb_server: String::new(),
+            lw_lb_scrobbling_enabled: true,
             lw_volume: 0.85,
         }
     }
@@ -240,6 +249,10 @@ impl Prefs {
         !self.lw_spotify_sp_dc.trim().is_empty()
     }
 
+    pub fn is_listenbrainz_connected(&self) -> bool {
+        !self.lw_lb_token.trim().is_empty()
+    }
+
     pub fn lossless_tier(&self) -> AudioQualityTier {
         AudioQualityTier::from_code(self.lw_lossless_quality)
     }
@@ -262,5 +275,7 @@ mod tests {
         // Missing field in older config files must deserialize cleanly to Sleek.
         let legacy: Prefs = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.lw_ui_vibe, UiVibe::Sleek);
+        assert!(legacy.lw_lb_scrobbling_enabled);
+        assert!(!legacy.is_listenbrainz_connected());
     }
 }

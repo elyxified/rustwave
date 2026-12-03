@@ -703,6 +703,25 @@ impl AudioEngine {
         self.meta_version.fetch_add(1, Ordering::Release);
     }
 
+    pub fn update_track_video_id(&self, track: &PlayableTrack, video_id: &str) {
+        if video_id.is_empty() {
+            return;
+        }
+        let mut snap = self.snapshot.lock();
+        let target_key = track.queue_key();
+        if let Some(cur) = snap.current.as_mut() {
+            if cur.queue_key() == target_key && cur.video_id.is_empty() {
+                cur.video_id = video_id.to_string();
+            }
+        }
+        for q in &mut snap.queue {
+            if q.queue_key() == target_key && q.video_id.is_empty() {
+                q.video_id = video_id.to_string();
+            }
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+    }
+
     pub fn set_stream_metadata(&self, codec: String, bitrate_kbps: u32, is_lossless: bool) {
         let mut snap = self.snapshot.lock();
         snap.stream_codec = codec;

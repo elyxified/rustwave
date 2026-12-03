@@ -9,7 +9,7 @@ use lastwave_core::{
     UiVibe,
     hex_label,
 };
-use lastwave_services::LyricsProviderId;
+use lastwave_services::{LyricsProviderId, normalize_lb_server};
 
 use crate::icons::{IconKind, icon_label, ui_icon};
 use crate::theme::{
@@ -185,8 +185,8 @@ impl LastWaveApp {
             (SettingsSection::Library, "library local folders music scan hidden excluded tracks recommendation restore"),
             (SettingsSection::Lyrics, "lyrics word-by-word character-by-character karaoke sweep provider romanization translation language"),
             (SettingsSection::Appearance, "appearance vibe style sleek minimal ambient glass theme graphite amoled pearl noctalia material shell live sync dynamic accent wavy progress seekbar now playing mini player ui scale"),
-            (SettingsSection::LastFm, "last.fm scrobbling api key secret session disconnect"),
-            (SettingsSection::Integrations, "integrations spotify sp_dc token cookie playlist liked discord rich presence mpris dbus media controls jam"),
+            (SettingsSection::LastFm, "last.fm listenbrainz scrobbling api key secret session disconnect"),
+            (SettingsSection::Integrations, "integrations listenbrainz scrobble token maloja koito spotify sp_dc cookie playlist liked discord rich presence mpris dbus media controls jam"),
             (SettingsSection::Sources, "sources streaming lossless quality addons manifest server url"),
             (SettingsSection::Experimental, "experimental labs canvas visualizer dsp character sync"),
             (SettingsSection::About, "about rustwave lastwave rust iced cpal symphonia biquad rusqlite license version"),
@@ -1063,6 +1063,37 @@ impl LastWaveApp {
                     ]
                     .into(),
                 ));
+
+                let lb_summary = if self.prefs.is_listenbrainz_connected() {
+                    format!(
+                        "Connected as @{} ({})",
+                        self.prefs.lw_lb_user,
+                        normalize_lb_server(&self.prefs.lw_lb_server)
+                    )
+                } else {
+                    "Not connected".to_string()
+                };
+                col = col.push(setting_card(
+                    c,
+                    "More Scrobblers · ListenBrainz",
+                    "Scrobble simultaneously to ListenBrainz, Maloja, or Koito alongside Last.fm",
+                    row![
+                        text(lb_summary)
+                            .size(12)
+                            .color(if self.prefs.is_listenbrainz_connected() {
+                                c.success
+                            } else {
+                                c.text_secondary
+                            })
+                            .width(Length::Fill),
+                        button(text("Configure ListenBrainz").size(12))
+                            .padding([7, 14])
+                            .style(pill_button_style(c, false))
+                            .on_press(Message::SelectSettingsSection(SettingsSection::Integrations)),
+                    ]
+                    .align_y(Alignment::Center)
+                    .into(),
+                ));
             }
             SettingsSection::Integrations => {
                 let connected = self.prefs.is_spotify_connected();
@@ -1137,6 +1168,110 @@ impl LastWaveApp {
                     "Spotify Web Token (sp_dc)",
                     "Uses your open.spotify.com sp_dc cookie + TOTP exchange for private playlists and Liked Songs",
                     sp_col.into(),
+                ));
+
+                let lb_connected = self.prefs.is_listenbrainz_connected();
+                let lb_status_label = if lb_connected {
+                    if self.prefs.lw_lb_user.is_empty() {
+                        "Connected".to_string()
+                    } else {
+                        format!("Connected as @{}", self.prefs.lw_lb_user)
+                    }
+                } else {
+                    "Not connected".to_string()
+                };
+                let mut lb_col = Column::new().spacing(10);
+                lb_col = lb_col.push(
+                    row![
+                        text("Account Status").size(12).color(c.text_secondary),
+                        horizontal_space(),
+                        container(text(lb_status_label).size(11).color(if lb_connected {
+                            c.accent
+                        } else {
+                            c.text_tertiary
+                        }))
+                        .padding([4, 10])
+                        .style(move |_| box_style(c.surface, c.outline_soft, 999.0)),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+                lb_col = lb_col.push(toggle_row(
+                    c,
+                    "Enable ListenBrainz scrobbling & Love sync",
+                    "Sends Now Playing, scrobbles after 15+ seconds (queued offline on errors), and syncs Likes.",
+                    self.prefs.lw_lb_scrobbling_enabled,
+                    Message::ToggleListenBrainzScrobbling,
+                ));
+                if let Some(ref note) = self.lb_status {
+                    lb_col = lb_col.push(text(note).size(12).color(c.text_secondary));
+                }
+                lb_col = lb_col.push(
+                    text_input(
+                        "Paste your user token from listenbrainz.org/settings...",
+                        &self.lb_token_input,
+                    )
+                    .on_input(Message::ListenBrainzTokenInputChanged)
+                    .on_submit(Message::ConnectListenBrainz)
+                    .padding(10)
+                    .style(input_style(c))
+                    .width(Length::Fill),
+                );
+                lb_col = lb_col.push(
+                    text_input(
+                        "Server URL (leave empty for https://api.listenbrainz.org — supports Maloja / Koito)",
+                        &self.lb_server_input,
+                    )
+                    .on_input(Message::ListenBrainzServerInputChanged)
+                    .on_submit(Message::ConnectListenBrainz)
+                    .padding(10)
+                    .style(input_style(c))
+                    .width(Length::Fill),
+                );
+                let mut lb_btns = Row::new().spacing(8).align_y(Alignment::Center);
+                lb_btns = lb_btns.push(
+                    button(
+                        text(if self.lb_connecting {
+                            "Validating..."
+                        } else if lb_connected {
+                            "Update & Validate"
+                        } else {
+                            "Connect ListenBrainz"
+                        })
+                        .size(12),
+                    )
+                    .padding([8, 14])
+                    .style(pill_button_style(c, true))
+                    .on_press(Message::ConnectListenBrainz),
+                );
+                if lb_connected {
+                    lb_btns = lb_btns.push(
+                        button(text("Refresh Stats").size(12))
+                            .padding([8, 14])
+                            .style(pill_button_style(c, false))
+                            .on_press(Message::LoadListenBrainzStats),
+                    );
+                    if self.lb_pending_count > 0 {
+                        lb_btns = lb_btns.push(
+                            button(text(format!("Sync {} Queued", self.lb_pending_count)).size(12))
+                                .padding([8, 14])
+                                .style(pill_button_style(c, false))
+                                .on_press(Message::FlushListenBrainzQueue),
+                        );
+                    }
+                    lb_btns = lb_btns.push(
+                        button(text("Disconnect").size(12))
+                            .padding([8, 14])
+                            .style(pill_button_style(c, false))
+                            .on_press(Message::DisconnectListenBrainz),
+                    );
+                }
+                lb_col = lb_col.push(lb_btns.wrap());
+
+                col = col.push(setting_card(
+                    c,
+                    "ListenBrainz Scrobbler (Maloja / Koito)",
+                    "Paste your user token from listenbrainz.org/settings — works standalone or alongside Last.fm",
+                    lb_col.into(),
                 ));
 
                 col = col.push(setting_card(

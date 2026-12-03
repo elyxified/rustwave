@@ -62,6 +62,16 @@ pub struct LocalPlayEntry {
     pub played_at_millis: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingListen {
+    pub id: i64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+    pub listened_at_sec: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalStatsSummary {
     pub total_plays: usize,
@@ -336,6 +346,21 @@ impl AppDatabase {
                     liked_at_millis INTEGER NOT NULL DEFAULT 0
                 );
                 PRAGMA user_version=12;",
+            )?;
+        }
+        if version < 13 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS pending_lb_listens (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL DEFAULT '',
+                    artist TEXT NOT NULL DEFAULT '',
+                    album TEXT NOT NULL DEFAULT '',
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    listened_at_sec INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_pending_lb_ts
+                    ON pending_lb_listens(listened_at_sec ASC);
+                PRAGMA user_version=13;",
             )?;
         }
         Ok(())
@@ -1111,6 +1136,81 @@ impl AppDatabase {
         let conn = self.conn.lock();
         let _ = conn.execute("DELETE FROM stream_cache WHERE video_id = ?1;", [video_id]);
     }
+
+    pub fn enqueue_lb_listen(
+        &self,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_ms: u64,
+        listened_at_sec: i64,
+    ) {
+        if title.trim().is_empty() || artist.trim().is_empty() {
+            return;
+        }
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "INSERT INTO pending_lb_listens(title, artist, album, duration_ms, listened_at_sec)
+             VALUES(?1, ?2, ?3, ?4, ?5);",
+            params![
+                title.trim(),
+                artist.trim(),
+                album.trim(),
+                duration_ms as i64,
+                listened_at_sec
+            ],
+        );
+    }
+
+    pub fn load_pending_lb_listens(&self, limit: usize) -> Vec<PendingListen> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, title, artist, album, duration_ms, listened_at_sec
+             FROM pending_lb_listens
+             ORDER BY listened_at_sec ASC, id ASC
+             LIMIT ?1;",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([limit as i64], |r| {
+            Ok(PendingListen {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                album: r.get(3)?,
+                duration_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                listened_at_sec: r.get(5)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn delete_lb_listens(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut conn = self.conn.lock();
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+        if let Ok(mut stmt) = tx.prepare("DELETE FROM pending_lb_listens WHERE id = ?1;") {
+            for id in ids {
+                let _ = stmt.execute([id]);
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    pub fn count_pending_lb_listens(&self) -> usize {
+        let conn = self.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM pending_lb_listens;", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as usize
+    }
 }
 
 #[cfg(test)]
@@ -1185,5 +1285,23 @@ mod tests {
         let cached = hits.get(&key).expect("cached match");
         assert_eq!(cached.video_id, "yt999");
         assert_eq!(cached.duration_ms, 320_000);
+    }
+
+    #[test]
+    fn pending_lb_listens_queue_roundtrips() {
+        let db = AppDatabase::in_memory().unwrap();
+        db.enqueue_lb_listen("Midnight City", "M83", "Hurry Up, We're Dreaming", 243_000, 1_700_000_000);
+        db.enqueue_lb_listen("Intro", "The xx", "xx", 127_000, 1_700_000_120);
+        assert_eq!(db.count_pending_lb_listens(), 2);
+
+        let batch = db.load_pending_lb_listens(10);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].title, "Midnight City");
+        assert_eq!(batch[1].artist, "The xx");
+
+        db.delete_lb_listens(&[batch[0].id]);
+        assert_eq!(db.count_pending_lb_listens(), 1);
+        let remaining = db.load_pending_lb_listens(10);
+        assert_eq!(remaining[0].title, "Intro");
     }
 }

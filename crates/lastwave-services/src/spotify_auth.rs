@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::Sha1;
 
-use lastwave_core::{AppDatabase, shared_http_client};
-use lastwave_innertube::InnerTubeClient;
+use lastwave_core::{AppDatabase, PlayableTrack, shared_http_client};
+use lastwave_innertube::{InnerTubeClient, is_disallowed_music_title, score_track_candidate};
 
 use crate::playlist_import::{
     ImportedPlaylistReport, PlaylistLinkPage, PlaylistLinkRow, PlaylistLinkSource,
@@ -42,6 +42,8 @@ const SECRETS_DICT_URLS: &[&str] = &[
 const KNOWN_LIBRARY_HASH: &str = "390c78e5b951029bad359785e69b07b536a509c581cbcd0aded5e5067f187455";
 const KNOWN_PLAYLIST_HASH: &str = "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
 const KNOWN_LIKED_HASH: &str = "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240";
+const SEARCH_TRACKS_HASH: &str = "bc1ca2fcd0ba1013a0fc88e6cc4f190af501851e3dafd3e1ef85840297694428";
+const SONG_RADIO_ENDPOINT: &str = "https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist";
 
 const MIN_PERSONAL_TOKEN_LEN: usize = 100;
 const TOKEN_GRACE_MS: u64 = 60_000;
@@ -355,6 +357,8 @@ struct AuthCache {
     sp_dc: String,
     personal_token: Option<String>,
     personal_exp_ms: u64,
+    guest_token: Option<String>,
+    guest_exp_ms: u64,
     client_token: Option<String>,
     client_exp_ms: u64,
     remembered_secret: String,
@@ -719,6 +723,55 @@ impl SpotifyAuth {
         }
     }
 
+    pub async fn public_or_personal_token(
+        &self,
+        raw_sp_dc: &str,
+        remembered_secret: &str,
+    ) -> Result<String> {
+        let cookie = clean_sp_dc(raw_sp_dc);
+        if !cookie.is_empty() {
+            if let Ok((tok, _)) = self.personal_token(&cookie, remembered_secret).await {
+                return Ok(tok);
+            }
+        }
+        {
+            let g = self.cache.lock();
+            if let Some(ref tok) = g.guest_token {
+                if now_ms() + TOKEN_GRACE_MS < g.guest_exp_ms {
+                    return Ok(tok.clone());
+                }
+            }
+        }
+        let server_secs = self.server_seconds("").await;
+        let client_secs = now_ms() / 1000;
+        let (fast_list, _) = Self::fast_secret_candidates(remembered_secret);
+        for secret in fast_list.into_iter().take(MAX_SECRET_ATTEMPTS) {
+            let key = xor_secret_key(&secret);
+            let otp_client = generate_otp(&key, client_secs);
+            let otp_server = generate_otp(&key, server_secs);
+            for reason in ["init", "transport"] {
+                let Some(json) = self
+                    .request_personal_token("", &otp_client, &otp_server, secret.version, reason)
+                    .await
+                else {
+                    continue;
+                };
+                let token = json.get("accessToken").and_then(Value::as_str).unwrap_or("");
+                if token.len() >= 60 {
+                    let exp_ms = json
+                        .get("accessTokenExpirationTimestampMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| now_ms() + 1_800_000);
+                    let mut g = self.cache.lock();
+                    g.guest_token = Some(token.to_string());
+                    g.guest_exp_ms = exp_ms;
+                    return Ok(token.to_string());
+                }
+            }
+        }
+        anyhow::bail!("Could not acquire Spotify public Web Player token.")
+    }
+
     pub async fn client_token(&self, device_id: &str) -> Option<String> {
         {
             let g = self.cache.lock();
@@ -872,6 +925,173 @@ impl SpotifyWebApi {
             anyhow::bail!("Spotify Pathfinder {operation} failed (HTTP {status}).");
         }
         anyhow::bail!("Spotify Pathfinder query failed for {operation}")
+    }
+
+    /// Executes a public-capable Pathfinder query (uses personal `sp_dc` token when signed in,
+    /// falling back transparently to an anonymous Spotify Web Player token).
+    async fn pathfinder_public_query(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+        operation: &str,
+        hash: &str,
+        variables: &Value,
+    ) -> Result<Value> {
+        let token = self
+            .auth
+            .public_or_personal_token(sp_dc, remembered_secret)
+            .await?;
+        let client_tok = self.auth.client_token(device_id).await;
+        let vars_str = serde_json::to_string(variables)?;
+        let ext_str = serde_json::to_string(&json!({
+            "persistedQuery": {
+                "version": 1,
+                "sha256Hash": hash
+            }
+        }))?;
+        let mut req = self
+            .auth
+            .http
+            .get(PATHFINDER_V1_URL)
+            .query(&[
+                ("operationName", operation),
+                ("variables", vars_str.as_str()),
+                ("extensions", ext_str.as_str()),
+            ])
+            .header("Authorization", format!("Bearer {token}"))
+            .header("App-Platform", "WebPlayer")
+            .header("User-Agent", WEB_UA)
+            .header("Accept", "application/json");
+        if let Some(ref ct) = client_tok {
+            req = req.header("Client-Token", ct);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status.as_u16() == 401 {
+            let mut g = self.auth.cache.lock();
+            g.guest_token = None;
+            g.guest_exp_ms = 0;
+        }
+        if !status.is_success() {
+            anyhow::bail!("Spotify Pathfinder {operation} failed (HTTP {status}).");
+        }
+        let json: Value = resp.json().await?;
+        if let Some(errs) = json.get("errors") {
+            anyhow::bail!("Spotify Pathfinder {operation} GraphQL error: {errs}");
+        }
+        Ok(json)
+    }
+
+    /// Searches Spotify's clean studio track catalog (official titles, artists, albums,
+    /// durations, and square cover art) without requiring user login.
+    pub async fn search_tracks_catalog(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, PlayableTrack)>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let vars = json!({
+            "searchTerm": q,
+            "offset": 0,
+            "limit": limit.clamp(1, 30),
+            "numberOfTopResults": 5,
+            "includeAudiobooks": false,
+            "includePreReleases": false,
+        });
+        let root = self
+            .pathfinder_public_query(
+                sp_dc,
+                remembered_secret,
+                device_id,
+                "searchTracks",
+                SEARCH_TRACKS_HASH,
+                &vars,
+            )
+            .await?;
+        Ok(parse_search_tracks_v2(&root, q))
+    }
+
+    /// Spotify's own Song Radio ("Go to song radio"): maps a matched track seed
+    /// to Spotify's inspired-by-mix playlist and loads its tracks.
+    pub async fn song_radio(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+        title: &str,
+        artist: &str,
+        duration_ms: u64,
+    ) -> Vec<PlayableTrack> {
+        let Ok((personal, _)) = self.auth.personal_token(sp_dc, remembered_secret).await else {
+            return Vec::new();
+        };
+        let q = format!("{} {}", title.trim(), artist.trim()).trim().to_string();
+        let Ok(hits) = self
+            .search_tracks_catalog(sp_dc, remembered_secret, device_id, &q, 8)
+            .await
+        else {
+            return Vec::new();
+        };
+        let Some((track_id, _)) = hits.into_iter().max_by_key(|(_, cand)| {
+            score_track_candidate(title, artist, duration_ms, cand)
+        }) else {
+            return Vec::new();
+        };
+        let client_tok = self.auth.client_token(device_id).await;
+        let url = format!("{SONG_RADIO_ENDPOINT}/spotify:track:{track_id}");
+        let mut req = self
+            .auth
+            .http
+            .get(&url)
+            .query(&[("response-format", "json")])
+            .header("Authorization", format!("Bearer {personal}"))
+            .header("App-Platform", "WebPlayer")
+            .header("User-Agent", WEB_UA)
+            .header("Accept", "application/json");
+        if let Some(ref ct) = client_tok {
+            req = req.header("Client-Token", ct);
+        }
+        let Ok(resp) = req.send().await else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(json) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let Some(playlist_id) = song_radio_playlist_id(&json) else {
+            return Vec::new();
+        };
+        let Ok(content) = self
+            .fetch_playlist_content(sp_dc, remembered_secret, device_id, &playlist_id)
+            .await
+        else {
+            return Vec::new();
+        };
+        content
+            .tracks
+            .into_iter()
+            .filter(|r| !is_disallowed_music_title(&r.title, ""))
+            .map(|r| PlayableTrack {
+                title: r.title,
+                artist: r.artist,
+                album: r.album,
+                artwork_url: r.artwork_url,
+                video_id: String::new(),
+                playback_url: String::new(),
+                playback_mime_type: String::new(),
+                duration_ms: r.duration_secs.saturating_mul(1000),
+                album_browse_id: String::new(),
+            })
+            .collect()
     }
 
     /// Lists the signed-in Spotify account's Liked Songs (if non-empty) and playlists.
@@ -1280,6 +1500,68 @@ fn parse_spotify_track_row(data: &Value) -> Option<SpotifyTrackRow> {
     })
 }
 
+fn song_radio_playlist_id(root: &Value) -> Option<String> {
+    let items = root.get("mediaItems")?.as_array()?;
+    for it in items {
+        let uri = it.get("uri").and_then(Value::as_str).unwrap_or("");
+        if let Some(id) = uri.strip_prefix("spotify:playlist:") {
+            if !id.is_empty() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_search_tracks_v2(root: &Value, query: &str) -> Vec<(String, PlayableTrack)> {
+    let mut out = Vec::new();
+    let Some(items) = root
+        .pointer("/data/searchV2/tracksV2/items")
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for it in items {
+        let Some(data) = it.pointer("/item/data") else {
+            continue;
+        };
+        let uri = data.get("uri").and_then(Value::as_str).unwrap_or("");
+        let id = uri
+            .strip_prefix("spotify:track:")
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let Some(row) = parse_spotify_track_row(data) else {
+            continue;
+        };
+        if is_disallowed_music_title(&row.title, query) {
+            continue;
+        }
+        let dur_ms = data
+            .pointer("/duration/totalMilliseconds")
+            .or_else(|| data.pointer("/trackDuration/totalMilliseconds"))
+            .and_then(Value::as_u64)
+            .unwrap_or(row.duration_secs.saturating_mul(1000));
+        out.push((
+            id,
+            PlayableTrack {
+                title: row.title,
+                artist: row.artist,
+                album: row.album,
+                artwork_url: row.artwork_url,
+                video_id: String::new(),
+                playback_url: String::new(),
+                playback_mime_type: String::new(),
+                duration_ms: dur_ms,
+                album_browse_id: String::new(),
+            },
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1311,5 +1593,41 @@ mod tests {
         assert_eq!(list[1].version, 59);
         let encoded = encode_stored_secret(&list[0]);
         assert_eq!(decode_stored_secret(&encoded), Some(list[0].clone()));
+    }
+
+    #[test]
+    fn parses_spotify_search_v2_and_radio_seed_uri() {
+        let sample = json!({
+            "data": {
+                "searchV2": {
+                    "tracksV2": {
+                        "items": [{
+                            "item": {
+                                "data": {
+                                    "uri": "spotify:track:0VjIjW4GlUZAMYd2vXMi3b",
+                                    "name": "Blinding Lights",
+                                    "artists": { "items": [{ "profile": { "name": "The Weeknd" } }] },
+                                    "albumOfTrack": {
+                                        "name": "After Hours",
+                                        "coverArt": { "sources": [{ "url": "https://i.scdn.co/image/abc", "width": 300 }] }
+                                    },
+                                    "duration": { "totalMilliseconds": 200040 }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let tracks = parse_search_tracks_v2(&sample, "blinding lights");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].0, "0VjIjW4GlUZAMYd2vXMi3b");
+        assert_eq!(tracks[0].1.title, "Blinding Lights");
+        assert_eq!(tracks[0].1.artist, "The Weeknd");
+        assert_eq!(tracks[0].1.album, "After Hours");
+        assert_eq!(tracks[0].1.duration_ms, 200040);
+
+        let radio = json!({ "mediaItems": [{ "uri": "spotify:playlist:37i9dQZF1E8abc" }] });
+        assert_eq!(song_radio_playlist_id(&radio).as_deref(), Some("37i9dQZF1E8abc"));
     }
 }

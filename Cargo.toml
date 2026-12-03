@@ -22,7 +22,7 @@ directories = "5.0"
 flate2 = "1.1"
 hex = "0.4"
 hmac = "0.12"
-iced = { version = "0.13", default-features = false, features = ["wgpu", "tokio", "image-without-codecs", "svg", "canvas"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "tokio", "image-without-codecs", "svg", "canvas", "advanced"] }
 image = { version = "0.24", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 lofty = "0.21"
 md-5 = "0.10"

@@ -1,9 +1,96 @@
 use std::collections::HashSet;
 
 use lastwave_core::artist_parser::{
-    LANGUAGE_TOKENS, NEUTRAL_WORDS, VERSION_WORDS, normalize_for_match,
+    LANGUAGE_TOKENS, NEUTRAL_WORDS, VERSION_WORDS, clean_song_title, normalize_for_match,
+    primary_artist_name,
 };
 use lastwave_core::PlayableTrack;
+
+const JUNK_TITLE_TERMS: &[&str] = &[
+    "slowed",
+    "reverb",
+    "nightcore",
+    "sped up",
+    "8d audio",
+    "bass boosted",
+    "tiktok",
+    "gameplay",
+    "walkthrough",
+    "trailer",
+    "minecraft",
+    "fortnite",
+    "tv live",
+    "1 hour",
+    "mashup",
+    "jukebox",
+    "megamix",
+    "nonstop",
+    "all songs",
+    "compilation",
+];
+
+/// Filters out common YouTube reupload/edit/compilation spam unless explicitly searched.
+pub fn is_disallowed_music_title(title: &str, query: &str) -> bool {
+    let lt = title.to_lowercase();
+    let lq = query.to_lowercase();
+    let query_wants_slowed_reverb = lq.contains("slowed") || lq.contains("reverb");
+    JUNK_TITLE_TERMS.iter().any(|term| {
+        if !lt.contains(term) {
+            return false;
+        }
+        if lq.contains(term) {
+            return false;
+        }
+        if query_wants_slowed_reverb && (*term == "slowed" || *term == "reverb") {
+            return false;
+        }
+        true
+    })
+}
+
+/// Fuzzy duplicate check matching `LastWave-Desktop-ref`'s radio filter:
+/// catches "(Remastered)", "- Topic", and featured-artist variants of queued songs.
+pub fn is_radio_duplicate(candidate: &PlayableTrack, queue: &[PlayableTrack]) -> bool {
+    let c_key = candidate.queue_key();
+    let c_title = normalize_for_match(&clean_song_title(&candidate.title));
+    let c_artist = normalize_for_match(&primary_artist_name(&candidate.artist));
+
+    for q in queue {
+        if !candidate.video_id.is_empty() && candidate.video_id == q.video_id {
+            return true;
+        }
+        if q.queue_key() == c_key {
+            return true;
+        }
+        if c_title.is_empty() {
+            continue;
+        }
+        let q_title = normalize_for_match(&clean_song_title(&q.title));
+        if q_title.is_empty() {
+            continue;
+        }
+        let title_match = if q_title == c_title {
+            true
+        } else {
+            let q_words: HashSet<&str> = q_title.split_whitespace().collect();
+            let c_words: HashSet<&str> = c_title.split_whitespace().collect();
+            let inter = q_words.intersection(&c_words).count();
+            let max_w = q_words.len().max(c_words.len()).max(1);
+            (inter * 100) / max_w >= 85
+        };
+        if !title_match {
+            continue;
+        }
+        let q_artist = normalize_for_match(&primary_artist_name(&q.artist));
+        if c_artist.is_empty() || q_artist.is_empty() {
+            continue;
+        }
+        if c_artist == q_artist || c_artist.contains(&q_artist) || q_artist.contains(&c_artist) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Scores a candidate track against a desired (title, artist, duration_ms)
 /// using LastWave's version-word penalty and duration gate rules.
@@ -95,5 +182,18 @@ mod tests {
             score_track_candidate("Blinding Lights", "The Weeknd", 200_000, &orig)
                 > score_track_candidate("Blinding Lights", "The Weeknd", 200_000, &remix)
         );
+    }
+
+    #[test]
+    fn filters_junk_and_detects_radio_duplicates() {
+        assert!(is_disallowed_music_title("Blinding Lights (Slowed + Reverb)", "blinding lights"));
+        assert!(!is_disallowed_music_title("Blinding Lights (Slowed + Reverb)", "blinding lights slowed"));
+        assert!(is_disallowed_music_title("Best Bollywood Nonstop Mashup Jukebox", ""));
+
+        let q = vec![PlayableTrack::new("Oh Caroline", "The 1975")];
+        let dup = PlayableTrack::new("Oh Caroline (Remastered 2024)", "The 1975 - Topic");
+        let other = PlayableTrack::new("Robbers", "The 1975");
+        assert!(is_radio_duplicate(&dup, &q));
+        assert!(!is_radio_duplicate(&other, &q));
     }
 }

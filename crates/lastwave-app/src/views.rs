@@ -5,7 +5,7 @@ use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
     Column, Row, Space, button, column, container, horizontal_space, image as iced_image,
     mouse_area, pick_list, rich_text, row, scrollable, slider, span, stack, text, text_input,
-    vertical_space,
+    tooltip, vertical_space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle};
 
@@ -17,7 +17,8 @@ use lastwave_core::{
 };
 use lastwave_innertube::YouTubeMusicEntity;
 use lastwave_services::{
-    JAM_MODE_HOST_ONLY, JAM_STATIONS, JamPhase, LyricLine, LyricsProviderId, split_syllable_chars,
+    JAM_MODE_HOST_ONLY, JAM_STATIONS, JamPhase, ListenBrainzRange, LyricLine, LyricsProviderId,
+    normalize_lb_server, split_syllable_chars,
 };
 
 use crate::icons::{IconKind, icon_label, ui_icon};
@@ -40,13 +41,37 @@ const VIRTUAL_THRESHOLD: usize = 24;
 
 #[inline]
 fn uni_text<'a>(s: impl AsRef<str> + iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
-    let adv = !s.as_ref().is_ascii();
+    let adv = s.as_ref().chars().any(|ch| {
+        !(ch.is_ascii()
+            || matches!(
+                ch,
+                '\u{00A0}'..='\u{00FF}' | '–' | '—' | '…' | '’' | '‘' | '“' | '”' | '•'
+            ))
+    });
     let w = text(s);
     if adv {
         w.shaping(iced::widget::text::Shaping::Advanced)
     } else {
         w
     }
+}
+
+fn with_shortcut_tip<'a>(
+    c: UiColors,
+    content: impl Into<Element<'a, Message>>,
+    tip: &'static str,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(tip).size(11).color(c.text_primary)).padding([5, 9]),
+        position,
+    )
+    .gap(6.0)
+    .padding(0)
+    .snap_within_viewport(true)
+    .style(modal_style(c, 8.0))
+    .into()
 }
 
 fn pill_fg(c: UiColors, filled: bool) -> Color {
@@ -451,44 +476,59 @@ impl LastWaveApp {
     }
 
     fn view_top_bar(&self, c: UiColors) -> Element<'_, Message> {
-        let toggle_rail_btn = button(ui_icon(
-            IconKind::Menu,
-            16.0,
-            if self.rail_expanded {
-                c.text_primary
-            } else {
-                c.text_secondary
-            },
-        ))
-        .on_press(Message::ToggleRail)
-        .padding([6, 8])
-        .style(ghost_button_style(c, false));
+        let toggle_rail_btn = with_shortcut_tip(
+            c,
+            button(ui_icon(
+                IconKind::Menu,
+                16.0,
+                if self.rail_expanded {
+                    c.text_primary
+                } else {
+                    c.text_secondary
+                },
+            ))
+            .on_press(Message::ToggleRail)
+            .padding([6, 8])
+            .style(ghost_button_style(c, false)),
+            "Toggle Navigation Sidebar",
+            tooltip::Position::Bottom,
+        );
 
-        let back_btn = button(ui_icon(
-            IconKind::Back,
-            16.0,
-            if self.nav_back.is_empty() {
-                c.text_tertiary
-            } else {
-                c.text_primary
-            },
-        ))
-        .on_press(Message::NavBack)
-        .padding([6, 8])
-        .style(ghost_button_style(c, false));
+        let back_btn = with_shortcut_tip(
+            c,
+            button(ui_icon(
+                IconKind::Back,
+                16.0,
+                if self.nav_back.is_empty() {
+                    c.text_tertiary
+                } else {
+                    c.text_primary
+                },
+            ))
+            .on_press(Message::NavBack)
+            .padding([6, 8])
+            .style(ghost_button_style(c, false)),
+            "Back (Alt+Left)",
+            tooltip::Position::Bottom,
+        );
 
-        let fwd_btn = button(ui_icon(
-            IconKind::Forward,
-            16.0,
-            if self.nav_forward.is_empty() {
-                c.text_tertiary
-            } else {
-                c.text_primary
-            },
-        ))
-        .on_press(Message::NavForward)
-        .padding([6, 8])
-        .style(ghost_button_style(c, false));
+        let fwd_btn = with_shortcut_tip(
+            c,
+            button(ui_icon(
+                IconKind::Forward,
+                16.0,
+                if self.nav_forward.is_empty() {
+                    c.text_tertiary
+                } else {
+                    c.text_primary
+                },
+            ))
+            .on_press(Message::NavForward)
+            .padding([6, 8])
+            .style(ghost_button_style(c, false)),
+            "Forward (Alt+Right)",
+            tooltip::Position::Bottom,
+        );
 
         let brand = row![
             text("RustWave").size(16).color(c.text_primary),
@@ -503,31 +543,84 @@ impl LastWaveApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let keycap = container(text("Ctrl+K").size(10).color(c.text_tertiary))
-            .padding([2, 7])
-            .style(move |_| box_style(
-                Color { a: 0.55, ..c.surface_overlay },
-                Color::TRANSPARENT,
-                6.0,
-            ));
-        let cmd_btn = button(
+        let search_suffix: Element<'_, Message> = if self.search_query.is_empty() {
+            container(text("Ctrl+F").size(10).color(c.text_tertiary))
+                .padding([2, 7])
+                .style(move |_| {
+                    box_style(
+                        Color {
+                            a: 0.55,
+                            ..c.surface_overlay
+                        },
+                        Color::TRANSPARENT,
+                        6.0,
+                    )
+                })
+                .into()
+        } else {
+            button(ui_icon(IconKind::Close, 12.0, c.text_secondary))
+                .padding([3, 5])
+                .on_press(Message::ClearSearchQuery)
+                .style(ghost_button_style(c, false))
+                .into()
+        };
+
+        let search_input = text_input("Search songs, artists, albums...", &self.search_query)
+            .id(self.top_search_id.clone())
+            .on_input(Message::TopSearchInputChanged)
+            .on_submit(Message::TopSearchSubmitted)
+            .size(12)
+            .padding([4, 6])
+            .width(Length::Fill)
+            .style(move |_, _| text_input::Style {
+                background: Background::Color(Color::TRANSPARENT),
+                border: Border::default(),
+                icon: c.text_secondary,
+                placeholder: c.text_tertiary,
+                value: c.text_primary,
+                selection: Color {
+                    a: 0.25,
+                    ..c.accent
+                },
+            });
+
+        let search_pill = container(
             row![
-                icon_label(
-                    IconKind::Search,
-                    "Search or jump...",
-                    14.0,
-                    12.0,
-                    c.text_secondary,
-                ),
-                horizontal_space(),
-                keycap,
+                button(ui_icon(IconKind::Search, 14.0, c.text_secondary))
+                    .padding([3, 4])
+                    .on_press(if self.search_query.trim().is_empty() {
+                        Message::FocusTopSearch
+                    } else {
+                        Message::TopSearchSubmitted
+                    })
+                    .style(ghost_button_style(c, false)),
+                search_input,
+                search_suffix,
             ]
-            .width(Length::Fixed(272.0))
+            .spacing(4)
             .align_y(Alignment::Center),
         )
-        .on_press(Message::ToggleCommandPalette)
-        .padding([6, 12])
-        .style(pill_button_style(c, false));
+        .width(Length::Fixed(316.0))
+        .padding([3, 10])
+        .style(move |_| {
+            box_style(
+                Color {
+                    a: 0.72,
+                    ..c.surface_raised
+                },
+                Color {
+                    a: 0.28,
+                    ..c.outline_soft
+                },
+                999.0,
+            )
+        });
+        let search_bar = with_shortcut_tip(
+            c,
+            search_pill,
+            "Search Spotify & YouTube Music (Ctrl+F or /)",
+            tooltip::Position::Bottom,
+        );
 
         let format_open = self.right_panel == RightPanelKind::FormatDetails;
         let bp_color = if format_open {
@@ -537,34 +630,44 @@ impl LastWaveApp {
         } else {
             c.text_secondary
         };
-        let audio_badge = button(
-            text(format!(
-                "{} · {}",
-                self.snap.quality_badge,
-                if self.snap.bit_perfect_status.is_bit_perfect() {
-                    "BIT-PERFECT"
-                } else {
-                    "SHARED"
-                }
-            ))
-            .size(11)
-            .color(bp_color),
-        )
-        .on_press(Message::ToggleFormatDetails)
-        .padding([5, 10])
-        .style(chip_button_style(c, format_open));
+        let audio_badge = with_shortcut_tip(
+            c,
+            button(
+                text(format!(
+                    "{} · {}",
+                    self.snap.quality_badge,
+                    if self.snap.bit_perfect_status.is_bit_perfect() {
+                        "BIT-PERFECT"
+                    } else {
+                        "SHARED"
+                    }
+                ))
+                .size(11)
+                .color(bp_color),
+            )
+            .on_press(Message::ToggleFormatDetails)
+            .padding([5, 10])
+            .style(chip_button_style(c, format_open)),
+            "Audio Format & Signal Path",
+            tooltip::Position::Bottom,
+        );
 
         let canvas_active = self.right_panel == RightPanelKind::Canvas;
-        let canvas_btn = button(icon_label(
-            IconKind::Sparkles,
-            "Canvas",
-            13.0,
-            11.0,
-            if canvas_active { c.accent } else { c.text_secondary },
-        ))
-        .on_press(Message::ToggleCanvas)
-        .padding([5, 10])
-        .style(chip_button_style(c, canvas_active));
+        let canvas_btn = with_shortcut_tip(
+            c,
+            button(icon_label(
+                IconKind::Sparkles,
+                "Canvas",
+                13.0,
+                11.0,
+                if canvas_active { c.accent } else { c.text_secondary },
+            ))
+            .on_press(Message::ToggleCanvas)
+            .padding([5, 10])
+            .style(chip_button_style(c, canvas_active)),
+            "Toggle Visualizer Canvas (V)",
+            tooltip::Position::Bottom,
+        );
 
         let jam_active = self.jam_snap.phase == JamPhase::Active;
         let jam_highlighted = self.nav == NavDestination::Jam || jam_active;
@@ -580,10 +683,15 @@ impl LastWaveApp {
         } else {
             text("Jam").size(11).color(jam_fg).into()
         };
-        let jam_btn = button(jam_content)
-            .on_press(Message::Navigate(NavDestination::Jam))
-            .padding([5, 10])
-            .style(chip_button_style(c, jam_highlighted));
+        let jam_btn = with_shortcut_tip(
+            c,
+            button(jam_content)
+                .on_press(Message::Navigate(NavDestination::Jam))
+                .padding([5, 10])
+                .style(chip_button_style(c, jam_highlighted)),
+            "Jam Listen Together",
+            tooltip::Position::Bottom,
+        );
 
         let next_theme = match self.prefs.lw_theme_variant {
             ThemeVariant::Graphite => ThemeVariant::Amoled,
@@ -592,33 +700,43 @@ impl LastWaveApp {
             ThemeVariant::Noctalia => ThemeVariant::Graphite,
         };
         let theme_active = self.prefs.lw_theme_variant == ThemeVariant::Noctalia;
-        let theme_btn = button(
-            icon_label(
-                IconKind::Palette,
-                match self.prefs.lw_theme_variant {
-                    ThemeVariant::Graphite => "Graphite",
-                    ThemeVariant::Amoled => "AMOLED",
-                    ThemeVariant::Pearl => "Pearl",
-                    ThemeVariant::Noctalia => "Noctalia",
-                },
-                12.0,
-                11.0,
-                if theme_active { c.accent } else { c.text_secondary },
-            ),
-        )
-        .on_press(Message::SelectTheme(next_theme))
-        .padding([5, 10])
-        .style(chip_button_style(c, theme_active));
+        let theme_btn = with_shortcut_tip(
+            c,
+            button(
+                icon_label(
+                    IconKind::Palette,
+                    match self.prefs.lw_theme_variant {
+                        ThemeVariant::Graphite => "Graphite",
+                        ThemeVariant::Amoled => "AMOLED",
+                        ThemeVariant::Pearl => "Pearl",
+                        ThemeVariant::Noctalia => "Noctalia",
+                    },
+                    12.0,
+                    11.0,
+                    if theme_active { c.accent } else { c.text_secondary },
+                ),
+            )
+            .on_press(Message::SelectTheme(next_theme))
+            .padding([5, 10])
+            .style(chip_button_style(c, theme_active)),
+            "Cycle Theme",
+            tooltip::Position::Bottom,
+        );
 
         let settings_active = self.nav == NavDestination::Settings;
-        let settings_btn = button(ui_icon(
-            IconKind::Settings,
-            16.0,
-            if settings_active { c.accent } else { c.text_secondary },
-        ))
-        .on_press(Message::Navigate(NavDestination::Settings))
-        .padding([6, 8])
-        .style(ghost_button_style(c, settings_active));
+        let settings_btn = with_shortcut_tip(
+            c,
+            button(ui_icon(
+                IconKind::Settings,
+                16.0,
+                if settings_active { c.accent } else { c.text_secondary },
+            ))
+            .on_press(Message::Navigate(NavDestination::Settings))
+            .padding([6, 8])
+            .style(ghost_button_style(c, settings_active)),
+            "Settings",
+            tooltip::Position::Bottom,
+        );
 
         let bar = row![
             toggle_rail_btn,
@@ -627,7 +745,7 @@ impl LastWaveApp {
             Space::new(4, 1),
             brand,
             horizontal_space(),
-            cmd_btn,
+            search_bar,
             horizontal_space(),
             audio_badge,
             canvas_btn,
@@ -876,7 +994,7 @@ impl LastWaveApp {
             .spacing(2)
             .align_y(Alignment::Center);
 
-        if !track.video_id.is_empty() {
+        if track.playback_url.is_empty() {
             row_el = row_el.push(
                 button(ui_icon(IconKind::Download, 14.0, c.text_secondary))
                     .padding([7, 8])
@@ -1066,7 +1184,11 @@ impl LastWaveApp {
             col = col.push(shelf_col);
         }
 
-        scrollable(col).style(scrollable_style(c)).into()
+        scrollable(col)
+            .id(self.track_scroll_id.clone())
+            .on_scroll(Message::TrackListScrolled)
+            .style(scrollable_style(c))
+            .into()
     }
 
     fn view_search(&self, c: UiColors) -> Element<'_, Message> {
@@ -1141,7 +1263,7 @@ impl LastWaveApp {
         }
 
         if self.search_loading {
-            col = col.push(text("Searching YouTube Music...").size(14).color(c.text_secondary));
+            col = col.push(text("Searching Spotify & YouTube Music...").size(14).color(c.text_secondary));
         }
         if let Some(err) = &self.search_error {
             col = col.push(text(format!("Search error: {err}")).size(13).color(c.danger));
@@ -1149,9 +1271,7 @@ impl LastWaveApp {
 
         if !self.search_results.songs.is_empty() {
             col = col.push(text("Songs").size(18).color(c.text_primary));
-            for (idx, t) in self.search_queue.iter().enumerate() {
-                col = col.push(self.view_track_row(c, t, &self.search_queue, idx));
-            }
+            col = col.push(self.render_track_list(c, &self.search_queue));
         }
         if !self.search_results.entities.is_empty() {
             col = col.push(text("Albums, Artists & Playlists").size(18).color(c.text_primary));
@@ -1166,7 +1286,11 @@ impl LastWaveApp {
             );
         }
 
-        scrollable(col).style(scrollable_style(c)).into()
+        scrollable(col)
+            .id(self.track_scroll_id.clone())
+            .on_scroll(Message::TrackListScrolled)
+            .style(scrollable_style(c))
+            .into()
     }
 
     fn view_album_detail<'a>(
@@ -1350,7 +1474,7 @@ impl LastWaveApp {
             );
         }
 
-        let content = column![
+        let mut content = column![
             text("Listening Stats").size(26).color(c.text_primary),
             text("Tracked locally in SQLite (no external account required)")
                 .size(13)
@@ -1369,6 +1493,264 @@ impl LastWaveApp {
             .spacing(12),
         ]
         .spacing(16);
+
+        if !self.prefs.is_listenbrainz_connected() {
+            content = content.push(
+                container(
+                    row![
+                        column![
+                            text("ListenBrainz Cloud Stats & History").size(15).color(c.text_primary),
+                            text("Connect your ListenBrainz token in Settings -> Integrations to sync scrobbles, top artists/releases, and weekly playlists.")
+                                .size(12)
+                                .color(c.text_secondary),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        button(text("Connect ListenBrainz").size(12))
+                            .padding([8, 14])
+                            .on_press(Message::OpenSettingsSection(SettingsSection::Integrations))
+                            .style(pill_button_style(c, true)),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding(16)
+                .style(panel_style(c, c.surface_raised, 14.0)),
+            );
+        } else {
+            let lb_sub = format!(
+                "@{} · {}",
+                if self.prefs.lw_lb_user.is_empty() {
+                    "connected"
+                } else {
+                    self.prefs.lw_lb_user.as_str()
+                },
+                normalize_lb_server(&self.prefs.lw_lb_server)
+            );
+            let mut range_row = Row::new().spacing(6).align_y(Alignment::Center);
+            for r in ListenBrainzRange::ALL {
+                range_row = range_row.push(
+                    button(text(r.label()).size(11))
+                        .padding([6, 11])
+                        .on_press(Message::SelectListenBrainzRange(r))
+                        .style(pill_button_style(c, self.lb_range == r)),
+                );
+            }
+            if self.lb_pending_count > 0 {
+                range_row = range_row.push(
+                    button(text(format!("Sync {} Queued", self.lb_pending_count)).size(11))
+                        .padding([6, 11])
+                        .on_press(Message::FlushListenBrainzQueue)
+                        .style(pill_button_style(c, false)),
+                );
+            }
+            range_row = range_row.push(horizontal_space());
+            range_row = range_row.push(
+                button(
+                    text(if self.lb_stats_loading {
+                        "Refreshing..."
+                    } else {
+                        "Refresh"
+                    })
+                    .size(11),
+                )
+                .padding([6, 12])
+                .on_press(Message::LoadListenBrainzStats)
+                .style(pill_button_style(c, false)),
+            );
+
+            let mut lb_section = Column::new().spacing(12);
+            lb_section = lb_section.push(
+                column![
+                    text("ListenBrainz Profile").size(20).color(c.text_primary),
+                    uni_text(lb_sub).size(12).color(c.text_secondary),
+                ]
+                .spacing(2),
+            );
+            lb_section = lb_section.push(range_row);
+
+            if let Some(ref err) = self.lb_stats_error {
+                lb_section = lb_section.push(text(err).size(12).color(c.danger));
+            }
+
+            if let Some(ref lb) = self.lb_stats {
+                let lb_summary = row![
+                    stat_card("ListenBrainz Listens", lb.total_listens.to_string()),
+                    stat_card("Artists", lb.total_artists.to_string()),
+                    stat_card("Releases", lb.total_releases.to_string()),
+                    stat_card("Recordings", lb.total_tracks.to_string()),
+                ]
+                .spacing(12);
+                lb_section = lb_section.push(lb_summary);
+
+                let mut lb_artists = Column::new().spacing(6);
+                lb_artists = lb_artists.push(text("Top Artists").size(15).color(c.text_primary));
+                if lb.top_artists.is_empty() {
+                    lb_artists = lb_artists.push(
+                        text("No artist stats for this range yet.")
+                            .size(12)
+                            .color(c.text_tertiary),
+                    );
+                } else {
+                    for (i, a) in lb.top_artists.iter().take(10).enumerate() {
+                        lb_artists = lb_artists.push(row![
+                            uni_text(format!("{}. {}", i + 1, a.name))
+                                .size(13)
+                                .color(c.text_primary),
+                            horizontal_space(),
+                            text(format!("{} plays", a.listen_count))
+                                .size(12)
+                                .color(c.text_secondary),
+                        ]);
+                    }
+                }
+
+                let mut lb_releases = Column::new().spacing(6);
+                lb_releases = lb_releases.push(text("Top Releases").size(15).color(c.text_primary));
+                if lb.top_releases.is_empty() {
+                    lb_releases = lb_releases.push(
+                        text("No release stats for this range yet.")
+                            .size(12)
+                            .color(c.text_tertiary),
+                    );
+                } else {
+                    for (i, r) in lb.top_releases.iter().take(10).enumerate() {
+                        lb_releases = lb_releases.push(
+                            row![
+                                self.artwork_widget(c, &r.artwork_url, 28.0),
+                                uni_text(format!("{}. {} — {}", i + 1, r.title, r.artist))
+                                    .size(12)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                                horizontal_space(),
+                                text(format!("{}", r.listen_count))
+                                    .size(12)
+                                    .color(c.text_secondary),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        );
+                    }
+                }
+
+                lb_section = lb_section.push(
+                    row![
+                        container(lb_artists)
+                            .padding(16)
+                            .width(Length::FillPortion(1))
+                            .style(panel_style(c, c.surface_raised, 14.0)),
+                        container(lb_releases)
+                            .padding(16)
+                            .width(Length::FillPortion(1))
+                            .style(panel_style(c, c.surface_raised, 14.0)),
+                    ]
+                    .spacing(12),
+                );
+
+                let mut lb_tracks = Column::new().spacing(6);
+                lb_tracks = lb_tracks.push(
+                    text("Top Recordings (Click to Play)").size(15).color(c.text_primary),
+                );
+                if lb.top_tracks.is_empty() {
+                    lb_tracks = lb_tracks.push(
+                        text("No recording stats for this range yet.")
+                            .size(12)
+                            .color(c.text_tertiary),
+                    );
+                } else {
+                    for (i, t) in lb.top_tracks.iter().take(10).enumerate() {
+                        lb_tracks = lb_tracks.push(
+                            button(
+                                row![
+                                    self.artwork_widget(c, &t.artwork_url, 28.0),
+                                    uni_text(format!("{}. {} — {}", i + 1, t.title, t.artist))
+                                        .size(12)
+                                        .color(c.text_primary)
+                                        .wrapping(Wrapping::None),
+                                    horizontal_space(),
+                                    text(format!("{}", t.listen_count))
+                                        .size(12)
+                                        .color(c.text_secondary),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            )
+                            .width(Length::Fill)
+                            .padding([4, 6])
+                            .on_press(Message::PlayTrackDirect(t.to_playable_track()))
+                            .style(ghost_button_style(c, false)),
+                        );
+                    }
+                }
+
+                let mut lb_recent = Column::new().spacing(6);
+                lb_recent = lb_recent.push(
+                    text("Recent Listens (Click to Play)").size(15).color(c.text_primary),
+                );
+                if lb.recent.is_empty() {
+                    lb_recent = lb_recent.push(
+                        text("No recent listens recorded yet.")
+                            .size(12)
+                            .color(c.text_tertiary),
+                    );
+                } else {
+                    for item in lb.recent.iter().take(10) {
+                        lb_recent = lb_recent.push(
+                            button(
+                                row![
+                                    self.artwork_widget(c, &item.artwork_url, 28.0),
+                                    column![
+                                        uni_text(&item.title)
+                                            .size(12)
+                                            .color(c.text_primary)
+                                            .wrapping(Wrapping::None),
+                                        uni_text(if item.album.is_empty() {
+                                            item.artist.clone()
+                                        } else {
+                                            format!("{} · {}", item.artist, item.album)
+                                        })
+                                        .size(11)
+                                        .color(c.text_secondary)
+                                        .wrapping(Wrapping::None),
+                                    ]
+                                    .spacing(1)
+                                    .width(Length::Fill)
+                                    .clip(true),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            )
+                            .width(Length::Fill)
+                            .padding([4, 6])
+                            .on_press(Message::PlayTrackDirect(item.to_playable_track()))
+                            .style(ghost_button_style(c, false)),
+                        );
+                    }
+                }
+
+                lb_section = lb_section.push(
+                    row![
+                        container(lb_tracks)
+                            .padding(16)
+                            .width(Length::FillPortion(1))
+                            .style(panel_style(c, c.surface_raised, 14.0)),
+                        container(lb_recent)
+                            .padding(16)
+                            .width(Length::FillPortion(1))
+                            .style(panel_style(c, c.surface_raised, 14.0)),
+                    ]
+                    .spacing(12),
+                );
+            } else if self.lb_stats_loading {
+                lb_section = lb_section.push(
+                    text("Loading ListenBrainz profile & stats...")
+                        .size(13)
+                        .color(c.text_secondary),
+                );
+            }
+
+            content = content.push(lb_section);
+        }
 
         scrollable(content).style(scrollable_style(c)).into()
     }
@@ -1402,7 +1784,11 @@ impl LastWaveApp {
                 }
             }
         }
-        scrollable(col).style(scrollable_style(c)).into()
+        scrollable(col)
+            .id(self.track_scroll_id.clone())
+            .on_scroll(Message::TrackListScrolled)
+            .style(scrollable_style(c))
+            .into()
     }
 
     fn view_playlists(&self, c: UiColors) -> Element<'_, Message> {
@@ -1537,6 +1923,77 @@ impl LastWaveApp {
             );
         }
 
+        if self.prefs.is_listenbrainz_connected() {
+            let mut lb_box = Column::new().spacing(8);
+            lb_box = lb_box.push(
+                row![
+                    column![
+                        text("ListenBrainz Playlists & Weekly Mixes")
+                            .size(14)
+                            .color(c.text_primary),
+                        text("Import your Weekly Exploration, Weekly Jams, and personal ListenBrainz playlists.")
+                            .size(12)
+                            .color(c.text_secondary),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(
+                        text(if self.lb_loading_playlists {
+                            "Loading..."
+                        } else {
+                            "Refresh"
+                        })
+                        .size(12),
+                    )
+                    .padding([8, 12])
+                    .on_press(Message::LoadListenBrainzPlaylists)
+                    .style(pill_button_style(c, false)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            if self.lb_playlists.is_empty() && !self.lb_loading_playlists {
+                lb_box = lb_box.push(
+                    text("Click Refresh to load your ListenBrainz Created-For & saved playlists.")
+                        .size(12)
+                        .color(c.text_tertiary),
+                );
+            } else {
+                for lp in &self.lb_playlists {
+                    let sub = if !lp.annotation.is_empty() {
+                        lp.annotation.clone()
+                    } else if !lp.creator.is_empty() {
+                        format!("{} · {} tracks", lp.creator, lp.track_count)
+                    } else {
+                        format!("{} tracks", lp.track_count)
+                    };
+                    lb_box = lb_box.push(
+                        row![
+                            column![
+                                uni_text(&lp.title).size(13).color(c.text_primary),
+                                uni_text(sub).size(11).color(c.text_secondary),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            button(text("Import").size(12))
+                                .padding([6, 12])
+                                .on_press(Message::ImportListenBrainzPlaylist(
+                                    lp.mbid.clone(),
+                                    lp.title.clone(),
+                                ))
+                                .style(pill_button_style(c, true)),
+                        ]
+                        .padding([4, 0])
+                        .align_y(Alignment::Center),
+                    );
+                }
+            }
+            col = col.push(
+                container(lb_box)
+                    .padding(14)
+                    .style(move |_| box_style(c.surface, c.outline, 8.0)),
+            );
+        }
+
         col = col.push(
             row![
                 text_input("New playlist name...", &self.new_playlist_title)
@@ -1587,7 +2044,11 @@ impl LastWaveApp {
                 .align_y(Alignment::Center),
             );
         }
-        scrollable(col).style(scrollable_style(c)).into()
+        scrollable(col)
+            .id(self.track_scroll_id.clone())
+            .on_scroll(Message::TrackListScrolled)
+            .style(scrollable_style(c))
+            .into()
     }
 
     fn view_library(&self, c: UiColors) -> Element<'_, Message> {
@@ -2329,10 +2790,15 @@ impl LastWaveApp {
         };
 
         let header_bar = row![
-            button(icon_label(IconKind::Back, "Back", 13.0, 12.0, c.text_primary))
-                .padding([6, 12])
-                .on_press(Message::NavBack)
-                .style(ghost_button_style(c, false)),
+            with_shortcut_tip(
+                c,
+                button(icon_label(IconKind::Back, "Back", 13.0, 12.0, c.text_primary))
+                    .padding([6, 12])
+                    .on_press(Message::NavBack)
+                    .style(ghost_button_style(c, false)),
+                "Back (Esc / Alt+Left)",
+                tooltip::Position::Bottom,
+            ),
             text("NOW PLAYING").size(11).color(c.text_tertiary),
             container(
                 text(format!(
@@ -2373,18 +2839,23 @@ impl LastWaveApp {
             art_card,
             row![
                 meta_left,
-                button(ui_icon(
-                    if liked {
-                        IconKind::HeartFilled
-                    } else {
-                        IconKind::HeartOutline
-                    },
-                    22.0,
-                    if liked { c.accent } else { c.text_secondary },
-                ))
-                .padding([8, 10])
-                .on_press(Message::ToggleLike(track.clone()))
-                .style(ghost_button_style(c, liked)),
+                with_shortcut_tip(
+                    c,
+                    button(ui_icon(
+                        if liked {
+                            IconKind::HeartFilled
+                        } else {
+                            IconKind::HeartOutline
+                        },
+                        22.0,
+                        if liked { c.accent } else { c.text_secondary },
+                    ))
+                    .padding([8, 10])
+                    .on_press(Message::ToggleLike(track.clone()))
+                    .style(ghost_button_style(c, liked)),
+                    "Like / Unlike (L)",
+                    tooltip::Position::Top,
+                ),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
@@ -2402,10 +2873,15 @@ impl LastWaveApp {
                 .padding([5, 11])
                 .on_press(Message::ToggleFormatDetails)
                 .style(chip_button_style(c, self.right_panel == RightPanelKind::FormatDetails)),
-                button(text("Equalizer").size(11))
-                    .padding([5, 11])
-                    .on_press(Message::ToggleEqualizer)
-                    .style(chip_button_style(c, self.right_panel == RightPanelKind::Equalizer)),
+                with_shortcut_tip(
+                    c,
+                    button(text("Equalizer").size(11))
+                        .padding([5, 11])
+                        .on_press(Message::ToggleEqualizer)
+                        .style(chip_button_style(c, self.right_panel == RightPanelKind::Equalizer)),
+                    "Toggle Equalizer (E)",
+                    tooltip::Position::Top,
+                ),
             ]
             .spacing(8)
             .width(Length::Fixed(332.0)),
@@ -3414,33 +3890,43 @@ impl LastWaveApp {
                 Message::Navigate(NavDestination::NowPlaying)
             };
             row![
-                button(
-                    row![
-                        self.artwork_widget(c, &track.artwork_url, 50.0),
-                        column![
-                            uni_text(&track.title).size(13).color(c.text_primary),
-                            uni_text(&track.artist).size(11).color(c.text_secondary),
+                with_shortcut_tip(
+                    c,
+                    button(
+                        row![
+                            self.artwork_widget(c, &track.artwork_url, 50.0),
+                            column![
+                                uni_text(&track.title).size(13).color(c.text_primary),
+                                uni_text(&track.artist).size(11).color(c.text_secondary),
+                            ]
+                            .spacing(2),
                         ]
-                        .spacing(2),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .padding([4, 8])
-                .on_press(toggle_np_msg)
-                .style(nav_button_style(c, self.nav == NavDestination::NowPlaying)),
-                button(ui_icon(
-                    if liked {
-                        IconKind::HeartFilled
-                    } else {
-                        IconKind::HeartOutline
-                    },
-                    15.0,
-                    if liked { c.accent } else { c.text_secondary },
-                ))
-                .padding([6, 8])
-                .on_press(Message::ToggleLike(track.clone()))
-                .style(ghost_button_style(c, liked)),
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 8])
+                    .on_press(toggle_np_msg)
+                    .style(nav_button_style(c, self.nav == NavDestination::NowPlaying)),
+                    "Toggle Now Playing (F11)",
+                    tooltip::Position::Top,
+                ),
+                with_shortcut_tip(
+                    c,
+                    button(ui_icon(
+                        if liked {
+                            IconKind::HeartFilled
+                        } else {
+                            IconKind::HeartOutline
+                        },
+                        15.0,
+                        if liked { c.accent } else { c.text_secondary },
+                    ))
+                    .padding([6, 8])
+                    .on_press(Message::ToggleLike(track.clone()))
+                    .style(ghost_button_style(c, liked)),
+                    "Like / Unlike Current Track (L)",
+                    tooltip::Position::Top,
+                ),
                 button(ui_icon(IconKind::MoreDots, 15.0, c.text_secondary))
                     .padding([6, 8])
                     .on_press(Message::OpenTrackMenu(
@@ -3477,16 +3963,21 @@ impl LastWaveApp {
         } else {
             IconKind::Play
         };
-        let play_circle = button(
-            container(ui_icon(play_icon, 16.0, play_fg))
-                .width(Length::Fixed(38.0))
-                .height(Length::Fixed(38.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .padding(0)
-        .on_press(Message::TogglePlayPause)
-        .style(primary_circle_button_style(c));
+        let play_circle = with_shortcut_tip(
+            c,
+            button(
+                container(ui_icon(play_icon, 16.0, play_fg))
+                    .width(Length::Fixed(38.0))
+                    .height(Length::Fixed(38.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .on_press(Message::TogglePlayPause)
+            .style(primary_circle_button_style(c)),
+            "Play / Pause (Space or Ctrl+Alt+P)",
+            tooltip::Position::Top,
+        );
 
         let repeat_active = self.snap.repeat_mode != RepeatMode::Off;
         let repeat_fg = if repeat_active { c.accent } else { c.text_secondary };
@@ -3497,27 +3988,47 @@ impl LastWaveApp {
         };
 
         let transport = row![
-            button(ui_icon(
-                IconKind::Shuffle,
-                14.0,
-                if self.snap.shuffle_enabled { c.accent } else { c.text_secondary },
-            ))
-            .padding([7, 8])
-            .on_press(Message::ToggleShuffle)
-            .style(ghost_button_style(c, self.snap.shuffle_enabled)),
-            button(ui_icon(IconKind::SkipPrev, 16.0, c.text_primary))
-                .padding([7, 10])
-                .on_press(Message::PrevTrack)
-                .style(ghost_button_style(c, false)),
-            play_circle,
-            button(ui_icon(IconKind::SkipNext, 16.0, c.text_primary))
-                .padding([7, 10])
-                .on_press(Message::NextTrack)
-                .style(ghost_button_style(c, false)),
-            button(repeat_content)
+            with_shortcut_tip(
+                c,
+                button(ui_icon(
+                    IconKind::Shuffle,
+                    14.0,
+                    if self.snap.shuffle_enabled { c.accent } else { c.text_secondary },
+                ))
                 .padding([7, 8])
-                .on_press(Message::CycleRepeat)
-                .style(ghost_button_style(c, repeat_active)),
+                .on_press(Message::ToggleShuffle)
+                .style(ghost_button_style(c, self.snap.shuffle_enabled)),
+                "Shuffle (S)",
+                tooltip::Position::Top,
+            ),
+            with_shortcut_tip(
+                c,
+                button(ui_icon(IconKind::SkipPrev, 16.0, c.text_primary))
+                    .padding([7, 10])
+                    .on_press(Message::PrevTrack)
+                    .style(ghost_button_style(c, false)),
+                "Previous Track (P or Shift+Left)",
+                tooltip::Position::Top,
+            ),
+            play_circle,
+            with_shortcut_tip(
+                c,
+                button(ui_icon(IconKind::SkipNext, 16.0, c.text_primary))
+                    .padding([7, 10])
+                    .on_press(Message::NextTrack)
+                    .style(ghost_button_style(c, false)),
+                "Next Track (N or Shift+Right)",
+                tooltip::Position::Top,
+            ),
+            with_shortcut_tip(
+                c,
+                button(repeat_content)
+                    .padding([7, 8])
+                    .on_press(Message::CycleRepeat)
+                    .style(ghost_button_style(c, repeat_active)),
+                "Cycle Repeat Mode (R)",
+                tooltip::Position::Top,
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -3542,11 +4053,21 @@ impl LastWaveApp {
         };
 
         let progress = row![
-            text(format_ms(pos as u64)).size(11).color(c.text_tertiary),
+            with_shortcut_tip(
+                c,
+                text(format_ms(pos as u64)).size(11).color(c.text_tertiary),
+                "Seek ±5s (Left / Right)",
+                tooltip::Position::Top,
+            ),
             seek_bar,
-            text(format_ms(self.snap.duration_ms))
-                .size(11)
-                .color(c.text_tertiary),
+            with_shortcut_tip(
+                c,
+                text(format_ms(self.snap.duration_ms))
+                    .size(11)
+                    .color(c.text_tertiary),
+                "Seek ±5s (Left / Right)",
+                tooltip::Position::Top,
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -3583,70 +4104,110 @@ impl LastWaveApp {
         };
 
         let right = row![
-            button(
-                text(&self.snap.quality_badge)
-                    .size(10)
-                    .color(if format_active { c.accent } else { c.text_secondary }),
-            )
-            .padding([5, 9])
-            .on_press(Message::ToggleFormatDetails)
-            .style(chip_button_style(c, format_active)),
-            button(ui_icon(
-                IconKind::Sparkles,
-                14.0,
-                if dock_canvas_active { c.accent } else { c.text_secondary },
-            ))
-            .padding([6, 8])
-            .on_press(Message::ToggleCanvas)
-            .style(ghost_button_style(c, dock_canvas_active)),
-            button(dock_jam_content)
+            with_shortcut_tip(
+                c,
+                button(
+                    text(&self.snap.quality_badge)
+                        .size(10)
+                        .color(if format_active { c.accent } else { c.text_secondary }),
+                )
+                .padding([5, 9])
+                .on_press(Message::ToggleFormatDetails)
+                .style(chip_button_style(c, format_active)),
+                "Audio Format & Signal Path",
+                tooltip::Position::Top,
+            ),
+            with_shortcut_tip(
+                c,
+                button(ui_icon(
+                    IconKind::Sparkles,
+                    14.0,
+                    if dock_canvas_active { c.accent } else { c.text_secondary },
+                ))
+                .padding([6, 8])
+                .on_press(Message::ToggleCanvas)
+                .style(ghost_button_style(c, dock_canvas_active)),
+                "Toggle Visualizer Canvas (V)",
+                tooltip::Position::Top,
+            ),
+            with_shortcut_tip(
+                c,
+                button(dock_jam_content)
+                    .padding([5, 8])
+                    .on_press(Message::Navigate(NavDestination::Jam))
+                    .style(ghost_button_style(c, dock_jam_highlighted)),
+                "Jam Session",
+                tooltip::Position::Top,
+            ),
+            with_shortcut_tip(
+                c,
+                button(
+                    text("Queue")
+                        .size(11)
+                        .color(if queue_active { c.accent } else { c.text_secondary }),
+                )
                 .padding([5, 8])
-                .on_press(Message::Navigate(NavDestination::Jam))
-                .style(ghost_button_style(c, dock_jam_highlighted)),
-            button(
-                text("Queue")
-                    .size(11)
-                    .color(if queue_active { c.accent } else { c.text_secondary }),
-            )
-            .padding([5, 8])
-            .on_press(Message::ToggleQueue)
-            .style(ghost_button_style(c, queue_active)),
-            button(
-                text("EQ")
-                    .size(11)
-                    .color(if eq_active { c.accent } else { c.text_secondary }),
-            )
-            .padding([5, 8])
-            .on_press(Message::ToggleEqualizer)
-            .style(ghost_button_style(c, eq_active)),
-            button(
-                text("Lyrics")
-                    .size(11)
-                    .color(if lyrics_active { c.accent } else { c.text_secondary }),
-            )
-            .padding([5, 8])
-            .on_press(Message::ToggleLyrics)
-            .style(ghost_button_style(c, lyrics_active)),
-            button(ui_icon(mute_kind, 15.0, c.text_secondary))
-                .padding([6, 7])
-                .on_press(Message::ToggleMute)
-                .style(ghost_button_style(c, false)),
+                .on_press(Message::ToggleQueue)
+                .style(ghost_button_style(c, queue_active)),
+                "Toggle Queue (Q)",
+                tooltip::Position::Top,
+            ),
+            with_shortcut_tip(
+                c,
+                button(
+                    text("EQ")
+                        .size(11)
+                        .color(if eq_active { c.accent } else { c.text_secondary }),
+                )
+                .padding([5, 8])
+                .on_press(Message::ToggleEqualizer)
+                .style(ghost_button_style(c, eq_active)),
+                "Toggle Equalizer (E)",
+                tooltip::Position::Top,
+            ),
+            with_shortcut_tip(
+                c,
+                button(
+                    text("Lyrics")
+                        .size(11)
+                        .color(if lyrics_active { c.accent } else { c.text_secondary }),
+                )
+                .padding([5, 8])
+                .on_press(Message::ToggleLyrics)
+                .style(ghost_button_style(c, lyrics_active)),
+                "Toggle Lyrics (Ctrl+L)",
+                tooltip::Position::Top,
+            ),
+            with_shortcut_tip(
+                c,
+                button(ui_icon(mute_kind, 15.0, c.text_secondary))
+                    .padding([6, 7])
+                    .on_press(Message::ToggleMute)
+                    .style(ghost_button_style(c, false)),
+                "Mute / Unmute (M) · Vol (Ctrl+Up/Down)",
+                tooltip::Position::Top,
+            ),
             slider(0.0..=1.0, self.snap.volume, Message::VolumeChanged)
                 .step(0.01_f32)
                 .style(slider_style(c))
                 .width(Length::Fixed(78.0)),
-            button(ui_icon(
-                IconKind::Expand,
-                14.0,
-                if np_active { c.accent } else { c.text_secondary },
-            ))
-            .padding([6, 8])
-            .on_press(if np_active {
-                Message::NavBack
-            } else {
-                Message::Navigate(NavDestination::NowPlaying)
-            })
-            .style(ghost_button_style(c, np_active)),
+            with_shortcut_tip(
+                c,
+                button(ui_icon(
+                    IconKind::Expand,
+                    14.0,
+                    if np_active { c.accent } else { c.text_secondary },
+                ))
+                .padding([6, 8])
+                .on_press(if np_active {
+                    Message::NavBack
+                } else {
+                    Message::Navigate(NavDestination::NowPlaying)
+                })
+                .style(ghost_button_style(c, np_active)),
+                "Toggle Now Playing (F11)",
+                tooltip::Position::Top,
+            ),
         ]
         .spacing(4)
         .align_y(Alignment::Center);
@@ -3827,7 +4388,7 @@ impl LastWaveApp {
             }
         }
 
-        if !track.video_id.is_empty() {
+        if track.playback_url.is_empty() {
             items = items.push(menu_item(
                 Some((IconKind::Download, 13.0, c.text_secondary)),
                 "Download Track".into(),

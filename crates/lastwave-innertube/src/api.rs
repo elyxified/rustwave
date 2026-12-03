@@ -11,7 +11,10 @@ use url::Url;
 use lastwave_core::database::StreamCacheEntry;
 use lastwave_core::{
     AppDatabase, AudioQualityTier, PlayableTrack, ResolvedStream, ResolvedStreamCache,
+    clean_song_title, primary_artist_name,
 };
+
+use crate::matcher::{is_disallowed_music_title, score_track_candidate};
 
 use crate::clients::{
     ALBUM_SEARCH_FILTER, ARTIST_SEARCH_FILTER, HOME_BROWSE_ID, MUSIC_API, PLAYER_CLIENTS,
@@ -126,11 +129,76 @@ impl InnerTubeClient {
         let json = self
             .post_json(MUSIC_API, "search", &WEB_REMIX_CLIENT, body)
             .await?;
-        Ok(parse_search_results(&json))
+        let mut res = parse_search_results(&json);
+        res.songs
+            .retain(|t| !is_disallowed_music_title(&t.title, query));
+        Ok(res)
+    }
+
+    /// Clean multi-tab YouTube Music search (`Songs`, `Artists`, `Albums`, `Playlists`)
+    /// matching LastWave Desktop instead of unfiltered YouTube mixed spam.
+    pub async fn search_all_filtered(&self, query: &str) -> Result<SearchResults, InnerTubeError> {
+        let (songs_res, artists_res, albums_res, playlists_res) = tokio::join!(
+            self.search_songs(query),
+            self.search_artists(query),
+            self.search_albums(query),
+            self.search_playlists(query),
+        );
+        let songs = songs_res?;
+        let mut entities = Vec::new();
+        if let Ok(a) = artists_res {
+            entities.extend(a.into_iter().take(6));
+        }
+        if let Ok(al) = albums_res {
+            entities.extend(al.into_iter().take(8));
+        }
+        if let Ok(pl) = playlists_res {
+            entities.extend(pl.into_iter().take(6));
+        }
+        Ok(SearchResults { songs, entities })
     }
 
     pub async fn search_songs(&self, query: &str) -> Result<Vec<PlayableTrack>, InnerTubeError> {
         Ok(self.search(query, Some(SONGS_SEARCH_FILTER)).await?.songs)
+    }
+
+    /// Finds the highest-scoring official YouTube Music audio track for metadata-only
+    /// tracks (e.g. Spotify search results, Spotify radio, or imported playlists).
+    pub async fn find_best_match(
+        &self,
+        title: &str,
+        artist: &str,
+        expected_duration_ms: u64,
+    ) -> Option<PlayableTrack> {
+        let clean_t = clean_song_title(title);
+        let primary_a = primary_artist_name(artist);
+        let q1 = format!("{} {}", clean_t.trim(), primary_a.trim())
+            .trim()
+            .to_string();
+        let q2 = format!("{} {}", title.trim(), artist.trim())
+            .trim()
+            .to_string();
+
+        let mut best: Option<(i32, PlayableTrack)> = None;
+        for q in [q1, q2] {
+            if q.is_empty() {
+                continue;
+            }
+            if let Ok(candidates) = self.search_songs(&q).await {
+                for cand in candidates.into_iter().take(12) {
+                    let s = score_track_candidate(title, artist, expected_duration_ms, &cand);
+                    if best.as_ref().map(|(bs, _)| s > *bs).unwrap_or(true) {
+                        best = Some((s, cand));
+                    }
+                }
+                if let Some((score, _)) = &best {
+                    if *score >= 80 {
+                        break;
+                    }
+                }
+            }
+        }
+        best.map(|(_, t)| t)
     }
 
     pub async fn search_albums(
@@ -212,12 +280,17 @@ impl InnerTubeClient {
         let body = serde_json::json!({
             "context": WEB_REMIX_CLIENT.context_json(vd.as_deref()),
             "videoId": video_id,
+            "playlistId": format!("RDAMVM{video_id}"),
+            "params": "wAEB",
             "isAudioOnly": true,
         });
         let json = self
             .post_json(MUSIC_API, "next", &WEB_REMIX_CLIENT, body)
             .await?;
-        Ok(parse_next_tracks(&json))
+        Ok(parse_next_tracks(&json)
+            .into_iter()
+            .filter(|t| t.video_id != video_id && !is_disallowed_music_title(&t.title, ""))
+            .collect())
     }
 
     pub fn invalidate_stream(&self, video_id: &str, db: Option<&AppDatabase>) {

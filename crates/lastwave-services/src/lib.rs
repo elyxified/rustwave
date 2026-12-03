@@ -3,6 +3,7 @@ pub mod discord_rpc;
 pub mod jam;
 pub mod lastfm;
 pub mod library;
+pub mod listenbrainz;
 pub mod lyrics;
 pub mod mpris;
 pub mod playlist_import;
@@ -19,6 +20,12 @@ pub use jam::{
 };
 pub use lastfm::LastFmClient;
 pub use library::{download_track_to_disk, scan_local_folders};
+pub use listenbrainz::{
+    LISTENBRAINZ_DEFAULT_SERVER, ListenBrainzClient, ListenBrainzPlaylistSummary,
+    ListenBrainzRange, ListenBrainzRecentItem, ListenBrainzStats, ListenBrainzTopArtist,
+    ListenBrainzTopRelease, ListenBrainzTopTrack, SubmitOutcome, clean_lb_token,
+    normalize_lb_server, user_profile_url,
+};
 pub use lyrics::{
     LyricLine, LyricLineGroup, LyricStanza, LyricSyllable, LyricsProviderId, LyricsRepository,
     LyricsResult, VocalRole, assemble_stanzas, decrypt_kugou_krc, parse_better_karaoke,
