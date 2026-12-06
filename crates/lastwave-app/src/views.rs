@@ -13,7 +13,8 @@ use lastwave_audio::{
     EQ_BAND_FREQS_HZ, EQ_MAX_GAIN_DB, EqualizerPresets, HeadphoneProfiles, eq_band_label,
 };
 use lastwave_core::{
-    NavDestination, NowPlayingStyle, PlayableTrack, RepeatMode, SettingsSection, ThemeVariant,
+    AlbumStatRow, ArtistStatRow, LocalPlayEntry, NavDestination, NowPlayingStyle, PlayableTrack,
+    RepeatMode, SettingsSection, StatsTimeRange, ThemeVariant, TrackStatRow,
 };
 use lastwave_innertube::YouTubeMusicEntity;
 use lastwave_services::{
@@ -30,8 +31,8 @@ use crate::theme::{
     shell_style, slider_style, topbar_style, track_row_button_style,
 };
 use crate::{
-    DetailView, LastWaveApp, Message, ResizeTarget, RightPanelKind, RowTrackAction, SearchFilter,
-    TrackQueue, format_ms,
+    ArtistDiscographyTab, DetailView, LastWaveApp, Message, ResizeTarget, RightPanelKind,
+    RowTrackAction, SearchFilter, StatsSort, StatsTab, TrackQueue, format_ms,
 };
 
 const TRACK_ROW_HEIGHT: f32 = 58.0;
@@ -1332,29 +1333,803 @@ impl LastWaveApp {
             .into()
     }
 
+    fn circular_artwork_widget(&self, c: UiColors, url: &str, size: f32) -> Element<'_, Message> {
+        let radius = size * 0.5;
+        if let Some(handle) = self.artwork_cache.get(url) {
+            container(
+                iced_image(handle.clone())
+                    .content_fit(iced::ContentFit::Cover)
+                    .width(Length::Fixed(size))
+                    .height(Length::Fixed(size)),
+            )
+            .clip(true)
+            .style(art_frame_style(c, radius))
+            .into()
+        } else {
+            container(ui_icon(
+                IconKind::MusicNote,
+                (size * 0.36).max(16.0),
+                c.text_tertiary,
+            ))
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(art_frame_style(c, radius))
+            .into()
+        }
+    }
+
+    fn view_artist_circle_card<'a>(
+        &'a self,
+        c: UiColors,
+        e: &'a YouTubeMusicEntity,
+    ) -> Element<'a, Message> {
+        let art = self.circular_artwork_widget(c, &e.artwork_url, 132.0);
+        button(
+            column![
+                art,
+                uni_text(&e.name)
+                    .size(13)
+                    .color(c.text_primary)
+                    .wrapping(Wrapping::None),
+                uni_text(if e.subtitle.is_empty() {
+                    "Artist"
+                } else {
+                    e.subtitle.as_str()
+                })
+                .size(11)
+                .color(c.text_secondary)
+                .wrapping(Wrapping::None),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center)
+            .width(Length::Fixed(140.0))
+            .clip(true),
+        )
+        .padding(10)
+        .on_press(Message::OpenEntity(e.clone()))
+        .style(card_button_style(c))
+        .into()
+    }
+
+    fn view_artist_popular_row<'a>(
+        &'a self,
+        c: UiColors,
+        track: &'a PlayableTrack,
+        play_count: &'a str,
+        queue: &TrackQueue,
+        idx: usize,
+        compact: bool,
+    ) -> Element<'a, Message> {
+        let is_current = self
+            .snap
+            .current
+            .as_ref()
+            .map(|cur| cur.queue_key() == track.queue_key())
+            .unwrap_or(false);
+
+        let rank_widget: Element<'a, Message> = if is_current {
+            container(ui_icon(IconKind::MusicNote, 13.0, c.accent))
+                .width(Length::Fixed(24.0))
+                .align_x(Alignment::Center)
+                .into()
+        } else {
+            container(text(format!("{}", idx + 1)).size(13).color(c.text_secondary))
+                .width(Length::Fixed(24.0))
+                .align_x(Alignment::Center)
+                .into()
+        };
+
+        let art = self.artwork_widget(c, &track.artwork_url, 40.0);
+        let dur = if track.duration_ms > 0 {
+            format_ms(track.duration_ms)
+        } else {
+            String::new()
+        };
+        let title_color = if is_current { c.accent } else { c.text_primary };
+        let sub_text = if !track.album.is_empty() {
+            track.album.clone()
+        } else {
+            track.artist.clone()
+        };
+
+        let mut btn_row = row![
+            rank_widget,
+            art,
+            column![
+                uni_text(&track.title)
+                    .size(14)
+                    .color(title_color)
+                    .wrapping(Wrapping::None),
+                uni_text(sub_text)
+                    .size(11)
+                    .color(c.text_secondary)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(2)
+            .width(Length::Fill)
+            .clip(true),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        if !compact && !play_count.is_empty() {
+            btn_row = btn_row.push(
+                container(
+                    uni_text(play_count)
+                        .size(12)
+                        .color(c.text_secondary)
+                        .wrapping(Wrapping::None),
+                )
+                .width(Length::Fixed(92.0))
+                .align_x(Alignment::End),
+            );
+        }
+
+        if !dur.is_empty() {
+            btn_row = btn_row.push(
+                container(text(dur).size(12).color(c.text_tertiary))
+                    .width(Length::Fixed(42.0))
+                    .align_x(Alignment::End),
+            );
+        }
+
+        let play_btn = button(btn_row)
+            .width(Length::Fill)
+            .padding([7, 10])
+            .on_press(Message::PlayTrack(Arc::clone(queue), idx))
+            .style(track_row_button_style(c, is_current));
+
+        let liked = self.is_liked(track);
+        let like_btn = button(ui_icon(
+            if liked {
+                IconKind::HeartFilled
+            } else {
+                IconKind::HeartOutline
+            },
+            14.0,
+            if liked { c.accent } else { c.text_tertiary },
+        ))
+        .padding([6, 7])
+        .on_press(Message::QueueRowAction(RowTrackAction::Like, Arc::clone(queue), idx))
+        .style(ghost_button_style(c, liked));
+
+        let menu_btn = button(ui_icon(IconKind::MoreDots, 15.0, c.text_secondary))
+            .padding([6, 7])
+            .on_press(Message::OpenTrackMenu(Arc::clone(queue), idx))
+            .style(ghost_button_style(c, false));
+
+        container(
+            mouse_area(
+                row![play_btn, like_btn, menu_btn]
+                    .spacing(2)
+                    .align_y(Alignment::Center),
+            )
+            .on_right_press(Message::OpenTrackMenu(Arc::clone(queue), idx)),
+        )
+        .height(Length::Fixed(54.0))
+        .width(Length::Fill)
+        .clip(true)
+        .into()
+    }
+
+    fn view_artist_release_card<'a>(
+        &'a self,
+        c: UiColors,
+        e: &'a YouTubeMusicEntity,
+    ) -> Element<'a, Message> {
+        let art = self.artwork_widget(c, &e.artwork_url, 144.0);
+        let sub = if e.subtitle.is_empty() {
+            "Release"
+        } else {
+            e.subtitle.as_str()
+        };
+        button(
+            column![
+                art,
+                uni_text(&e.name)
+                    .size(13)
+                    .color(c.text_primary)
+                    .wrapping(Wrapping::None),
+                uni_text(sub)
+                    .size(11)
+                    .color(c.text_secondary)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(7)
+            .width(Length::Fixed(144.0))
+            .clip(true),
+        )
+        .padding(10)
+        .on_press(Message::OpenEntity(e.clone()))
+        .style(card_button_style(c))
+        .into()
+    }
+
+    fn view_artist_entity_shelf<'a>(
+        &'a self,
+        c: UiColors,
+        heading: String,
+        items: &'a [YouTubeMusicEntity],
+        circular: bool,
+    ) -> Element<'a, Message> {
+        let mut cards = Row::new().spacing(12);
+        for ent in items {
+            if circular {
+                cards = cards.push(self.view_artist_circle_card(c, ent));
+            } else {
+                cards = cards.push(self.view_artist_release_card(c, ent));
+            }
+        }
+        column![
+            uni_text(heading).size(19).color(c.text_primary),
+            scrollable(cards)
+                .direction(scrollable::Direction::Horizontal(Default::default()))
+                .style(scrollable_style(c)),
+        ]
+        .spacing(12)
+        .into()
+    }
+
     fn view_artist_detail<'a>(
         &'a self,
         c: UiColors,
         artist: &'a lastwave_innertube::YtArtistPage,
     ) -> Element<'a, Message> {
-        let header = column![
-            back_pill_btn(c, Message::BackFromDetail),
+        let rail_w = if self.rail_expanded {
+            self.prefs.lw_rail_width + 5.0
+        } else {
+            0.0
+        };
+        let panel_w = if self.right_panel != RightPanelKind::None {
+            self.prefs.lw_right_panel_width + 5.0
+        } else {
+            0.0
+        };
+        let avail_w = (self.window_size.width - rail_w - panel_w - 48.0).max(460.0);
+
+        // -- Hero Banner ---------------------------------------------------------
+        let hero_h = 236.0;
+        let banner_handle = self
+            .artist_banner
+            .as_ref()
+            .filter(|(u, _)| u == &artist.banner_url)
+            .map(|(_, h)| h)
+            .or_else(|| self.artwork_cache.get(&artist.artwork_url));
+
+        let hero_bg: Element<'a, Message> = if let Some(handle) = banner_handle {
+            iced_image(handle.clone())
+                .content_fit(iced::ContentFit::Cover)
+                .width(Length::Fill)
+                .height(Length::Fixed(hero_h))
+                .into()
+        } else {
+            container(Space::new(Length::Fill, Length::Fixed(hero_h)))
+                .style(ambient_stage_style(c))
+                .into()
+        };
+
+        let scrim = container(Space::new(Length::Fill, Length::Fixed(hero_h)))
+            .style(move |_| {
+                let grad = iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                    .add_stop(0.0, Color::from_rgba(0.03, 0.03, 0.05, 0.24))
+                    .add_stop(0.45, Color::from_rgba(0.04, 0.04, 0.07, 0.48))
+                    .add_stop(1.0, Color::from_rgba(0.05, 0.05, 0.08, 0.90));
+                container::Style {
+                    background: Some(Background::from(grad)),
+                    ..Default::default()
+                }
+            });
+
+        let audience_text = if !artist.monthly_listeners.is_empty()
+            && !artist.subscribers.is_empty()
+        {
+            format!("{} · {} subscribers", artist.monthly_listeners, artist.subscribers)
+        } else if !artist.monthly_listeners.is_empty() {
+            artist.monthly_listeners.clone()
+        } else if !artist.subscribers.is_empty() {
+            format!("{} subscribers", artist.subscribers)
+        } else {
+            "Artist".to_string()
+        };
+
+        let catalog_summary = format!(
+            "{} popular tracks · {} albums · {} singles",
+            artist.songs.len(),
+            artist.albums.len(),
+            artist.singles.len()
+        );
+
+        let verified_badge = row![
+            container(ui_icon(IconKind::CheckOn, 13.0, Color::WHITE))
+                .padding([3, 5])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.24, 0.57, 0.96))),
+                    border: Border {
+                        radius: 999.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            text("Verified Artist")
+                .size(12)
+                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.92)),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+
+        let hero_overlay = container(
+            column![
+                row![back_pill_btn(c, Message::BackFromDetail)],
+                vertical_space(),
+                verified_badge,
+                uni_text(&artist.name).size(38).color(Color::WHITE),
+                row![
+                    uni_text(audience_text)
+                        .size(13)
+                        .color(Color::from_rgba(1.0, 1.0, 1.0, 0.92)),
+                    text("·").size(13).color(Color::from_rgba(1.0, 1.0, 1.0, 0.55)),
+                    text(catalog_summary)
+                        .size(12)
+                        .color(Color::from_rgba(1.0, 1.0, 1.0, 0.72)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(hero_h))
+        .padding([16, 22]);
+
+        let hero_card = container(stack![hero_bg, scrim, hero_overlay])
+            .width(Length::Fill)
+            .height(Length::Fixed(hero_h))
+            .clip(true)
+            .style(panel_style(c, c.surface_raised, 16.0));
+
+        // -- Action Bar ----------------------------------------------------------
+        let is_followed = self.followed_artists.contains_key(&artist.browse_id);
+        let play_circle = button(
+            container(ui_icon(IconKind::Play, 20.0, on_accent(c)))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(46.0))
+        .height(Length::Fixed(46.0))
+        .padding(0)
+        .on_press(Message::PlayArtistAll(false))
+        .style(primary_circle_button_style(c));
+
+        let shuffle_btn = button(icon_label(
+            IconKind::Shuffle,
+            "Shuffle",
+            14.0,
+            13.0,
+            c.text_primary,
+        ))
+        .padding([9, 16])
+        .on_press(Message::PlayArtistAll(true))
+        .style(pill_button_style(c, false));
+
+        let radio_btn = button(icon_label(
+            IconKind::Sparkles,
+            "Artist Radio",
+            14.0,
+            13.0,
+            c.text_primary,
+        ))
+        .padding([9, 16])
+        .on_press(Message::StartArtistRadio)
+        .style(pill_button_style(c, false));
+
+        let follow_btn = button(text(if is_followed { "Following" } else { "Follow" }).size(13))
+            .padding([9, 18])
+            .on_press(Message::ToggleFollowArtist)
+            .style(pill_button_style(c, is_followed));
+
+        let action_bar = row![play_circle, shuffle_btn, radio_btn, follow_btn]
+            .spacing(12)
+            .align_y(Alignment::Center);
+
+        // -- Popular + You Liked -------------------------------------------------
+        let compact_rows = avail_w < 920.0;
+        let show_limit = self.artist_popular_limit.min(artist.songs.len());
+        let mut popular_list = Column::new().spacing(2);
+        for (idx, t) in artist.songs.iter().take(show_limit).enumerate() {
+            let play_str = artist
+                .song_play_counts
+                .get(idx)
+                .map(String::as_str)
+                .unwrap_or("");
+            popular_list = popular_list.push(self.view_artist_popular_row(
+                c,
+                t,
+                play_str,
+                &self.detail_queue,
+                idx,
+                compact_rows,
+            ));
+        }
+
+        let mut popular_col = Column::new().spacing(10).push(
             row![
-                self.artwork_widget(c, &artist.artwork_url, 108.0),
+                text("Popular").size(20).color(c.text_primary),
+                horizontal_space(),
+                text(format!("{} songs", artist.songs.len()))
+                    .size(12)
+                    .color(c.text_tertiary),
+            ]
+            .align_y(Alignment::Center),
+        );
+        if artist.songs.is_empty() {
+            popular_col = popular_col.push(
+                text("No top tracks returned for this artist.")
+                    .size(13)
+                    .color(c.text_secondary),
+            );
+        } else {
+            popular_col = popular_col.push(popular_list);
+            if artist.songs.len() > 5 {
+                let toggle_label = if show_limit <= 5 {
+                    "See more".to_string()
+                } else if show_limit <= 15 && artist.songs.len() > 15 {
+                    format!("Show more ({} total)", artist.songs.len())
+                } else {
+                    "Show less".to_string()
+                };
+                popular_col = popular_col.push(
+                    button(text(toggle_label).size(12).color(c.text_secondary))
+                        .padding([6, 10])
+                        .on_press(Message::CycleArtistPopularLimit)
+                        .style(ghost_button_style(c, false)),
+                );
+            }
+        }
+
+        let liked_matches = self.artist_liked_tracks(&artist.name);
+        let liked_count = liked_matches.len();
+        let liked_label = if liked_count == 1 {
+            "1 liked song".to_string()
+        } else {
+            format!("{liked_count} liked songs")
+        };
+
+        let liked_avatar = stack![
+            self.circular_artwork_widget(c, &artist.artwork_url, 60.0),
+            container(
+                container(ui_icon(IconKind::HeartFilled, 11.0, on_accent(c)))
+                    .padding(5)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(c.accent)),
+                        border: Border {
+                            color: c.surface_raised,
+                            width: 2.0,
+                            radius: 999.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            )
+            .width(Length::Fixed(64.0))
+            .height(Length::Fixed(64.0))
+            .align_x(Alignment::End)
+            .align_y(Alignment::End),
+        ];
+
+        let mut liked_card_col = Column::new().spacing(12).push(
+            row![
+                liked_avatar,
                 column![
-                    uni_text(&artist.name).size(24).color(c.text_primary),
-                    text("Top Songs").size(14).color(c.text_secondary),
+                    text(liked_label).size(15).color(c.text_primary),
+                    uni_text(format!("By {}", artist.name))
+                        .size(12)
+                        .color(c.text_secondary),
                 ]
                 .spacing(4),
             ]
-            .spacing(16)
+            .spacing(14)
             .align_y(Alignment::Center),
+        );
+
+        if liked_count > 0 {
+            let mut preview = Column::new().spacing(4);
+            for t in liked_matches.iter().take(3) {
+                preview = preview.push(
+                    uni_text(format!("• {}", t.title))
+                        .size(12)
+                        .color(c.text_secondary)
+                        .wrapping(Wrapping::None),
+                );
+            }
+            liked_card_col = liked_card_col.push(preview);
+            liked_card_col = liked_card_col.push(
+                button(icon_label(
+                    IconKind::Play,
+                    "Play Liked",
+                    12.0,
+                    12.0,
+                    on_accent(c),
+                ))
+                .padding([7, 14])
+                .on_press(Message::PlayArtistLiked)
+                .style(pill_button_style(c, true)),
+            );
+        } else {
+            liked_card_col = liked_card_col.push(
+                text("Like songs by this artist to see them collected here.")
+                    .size(12)
+                    .color(c.text_tertiary),
+            );
+        }
+
+        let liked_card_container = container(liked_card_col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(panel_style(c, c.surface_raised, 12.0));
+
+        let liked_section = column![
+            text("You Liked").size(20).color(c.text_primary),
+            if liked_count > 0 {
+                Element::from(
+                    button(liked_card_container)
+                        .padding(0)
+                        .width(Length::Fill)
+                        .on_press(Message::PlayArtistLiked)
+                        .style(card_button_style(c)),
+                )
+            } else {
+                liked_card_container.into()
+            },
         ]
         .spacing(12);
-        column![header, self.view_track_list_scrollable(c, &self.detail_queue)]
-            .spacing(14)
-            .height(Length::Fill)
+
+        let top_split: Element<'a, Message> = if avail_w >= 760.0 {
+            row![
+                container(popular_col).width(Length::FillPortion(13)),
+                container(liked_section).width(Length::Fixed(292.0)),
+            ]
+            .spacing(24)
+            .align_y(Alignment::Start)
             .into()
+        } else {
+            column![popular_col, liked_section].spacing(18).into()
+        };
+
+        // -- Discography (Albums + Singles & EPs) --------------------------------
+        let discography_items = self.artist_discography_items(artist);
+        let pop_count = {
+            let mut seen = std::collections::HashSet::new();
+            artist
+                .albums
+                .iter()
+                .chain(artist.singles.iter())
+                .filter(|e| {
+                    seen.insert(if !e.browse_id.is_empty() {
+                        e.browse_id.as_str()
+                    } else {
+                        e.name.as_str()
+                    })
+                })
+                .count()
+        };
+        let disc_tabs = [
+            (
+                ArtistDiscographyTab::PopularReleases,
+                format!("Popular releases ({pop_count})"),
+            ),
+            (
+                ArtistDiscographyTab::Albums,
+                format!("Albums ({})", artist.albums.len()),
+            ),
+            (
+                ArtistDiscographyTab::SinglesAndEps,
+                format!("Singles and EPs ({})", artist.singles.len()),
+            ),
+        ];
+
+        let mut filter_pills = Row::new().spacing(8);
+        for (tab_kind, label) in disc_tabs {
+            let active = self.artist_discography_tab == tab_kind;
+            filter_pills = filter_pills.push(
+                button(text(label).size(12))
+                    .padding([6, 14])
+                    .on_press(Message::SetArtistDiscographyTab(tab_kind))
+                    .style(chip_button_style(c, active)),
+            );
+        }
+
+        let mut discography_col = Column::new().spacing(12).push(
+            row![
+                text("Discography").size(20).color(c.text_primary),
+                horizontal_space(),
+                button(
+                    text(if self.artist_discography_expanded {
+                        "Show less"
+                    } else {
+                        "Show all"
+                    })
+                    .size(12)
+                    .color(c.text_secondary),
+                )
+                .padding([5, 10])
+                .on_press(Message::ToggleArtistDiscographyExpanded)
+                .style(ghost_button_style(c, false)),
+            ]
+            .align_y(Alignment::Center),
+        );
+        discography_col = discography_col.push(filter_pills);
+
+        if discography_items.is_empty() {
+            discography_col = discography_col.push(
+                text("No releases available in this category.")
+                    .size(13)
+                    .color(c.text_secondary),
+            );
+        } else if self.artist_discography_expanded {
+            let cols_per_row = (avail_w / 176.0).floor().clamp(2.0, 8.0) as usize;
+            let mut grid = Column::new().spacing(12);
+            for chunk in discography_items.chunks(cols_per_row) {
+                let mut r = Row::new().spacing(12);
+                for ent in chunk {
+                    r = r.push(self.view_artist_release_card(c, ent));
+                }
+                grid = grid.push(r);
+            }
+            discography_col = discography_col.push(grid);
+        } else {
+            let mut cards = Row::new().spacing(12);
+            for ent in discography_items {
+                cards = cards.push(self.view_artist_release_card(c, ent));
+            }
+            discography_col = discography_col.push(
+                scrollable(cards)
+                    .direction(scrollable::Direction::Horizontal(Default::default()))
+                    .style(scrollable_style(c)),
+            );
+        }
+
+        // -- Build Full Scrollable Artist Page -----------------------------------
+        let mut page_col = Column::new()
+            .spacing(26)
+            .push(hero_card)
+            .push(action_bar)
+            .push(top_split)
+            .push(discography_col);
+
+        if !artist.featured_on.is_empty() {
+            page_col = page_col.push(self.view_artist_entity_shelf(
+                c,
+                format!("Featuring {}", artist.name),
+                &artist.featured_on,
+                false,
+            ));
+        }
+
+        if !self.artist_video_queue.is_empty() {
+            let mut v_cards = Row::new().spacing(12);
+            for (idx, v) in self.artist_video_queue.iter().enumerate() {
+                let art = self.artwork_widget(c, &v.artwork_url, 144.0);
+                v_cards = v_cards.push(
+                    mouse_area(
+                        button(
+                            column![
+                                art,
+                                uni_text(&v.title)
+                                    .size(13)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                                uni_text(&v.artist)
+                                    .size(11)
+                                    .color(c.text_secondary)
+                                    .wrapping(Wrapping::None),
+                            ]
+                            .spacing(7)
+                            .width(Length::Fixed(144.0))
+                            .clip(true),
+                        )
+                        .padding(10)
+                        .on_press(Message::PlayTrack(Arc::clone(&self.artist_video_queue), idx))
+                        .style(card_button_style(c)),
+                    )
+                    .on_right_press(Message::OpenTrackMenu(
+                        Arc::clone(&self.artist_video_queue),
+                        idx,
+                    )),
+                );
+            }
+            page_col = page_col.push(
+                column![
+                    text("Music Videos").size(19).color(c.text_primary),
+                    scrollable(v_cards)
+                        .direction(scrollable::Direction::Horizontal(Default::default()))
+                        .style(scrollable_style(c)),
+                ]
+                .spacing(12),
+            );
+        }
+
+        if !artist.artist_playlists.is_empty() {
+            page_col = page_col.push(self.view_artist_entity_shelf(
+                c,
+                "Artist Playlists".to_string(),
+                &artist.artist_playlists,
+                false,
+            ));
+        }
+
+        if !artist.related_artists.is_empty() {
+            page_col = page_col.push(self.view_artist_entity_shelf(
+                c,
+                "Fans also like".to_string(),
+                &artist.related_artists,
+                true,
+            ));
+        }
+
+        for shelf in &artist.shelves {
+            if !shelf.entities.is_empty() {
+                page_col = page_col.push(self.view_artist_entity_shelf(
+                    c,
+                    shelf.title.clone(),
+                    &shelf.entities,
+                    false,
+                ));
+            }
+        }
+
+        if !artist.description.is_empty()
+            || !artist.monthly_listeners.is_empty()
+            || !artist.subscribers.is_empty()
+        {
+            let about_stats = if !artist.monthly_listeners.is_empty() {
+                artist.monthly_listeners.clone()
+            } else {
+                format!("{} subscribers", artist.subscribers)
+            };
+            let about_card = container(
+                row![
+                    self.circular_artwork_widget(c, &artist.artwork_url, 96.0),
+                    column![
+                        uni_text(about_stats).size(16).color(c.text_primary),
+                        if !artist.description.is_empty() {
+                            Element::from(
+                                uni_text(&artist.description)
+                                    .size(13)
+                                    .color(c.text_secondary),
+                            )
+                        } else {
+                            Space::new(0, 0).into()
+                        },
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                ]
+                .spacing(20)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(20)
+            .style(panel_style(c, c.surface_raised, 14.0));
+
+            page_col = page_col.push(
+                column![text("About").size(20).color(c.text_primary), about_card].spacing(12),
+            );
+        }
+
+        scrollable(page_col.padding(Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 24.0,
+            left: 0.0,
+        }))
+        .id(self.track_scroll_id.clone())
+        .on_scroll(Message::TrackListScrolled)
+        .height(Length::Fill)
+        .style(scrollable_style(c))
+        .into()
     }
 
     fn view_playlist_detail<'a>(
@@ -1437,333 +2212,1919 @@ impl LastWaveApp {
     }
 
     fn view_stats(&self, c: UiColors) -> Element<'_, Message> {
-        let total_mins = self.stats.total_duration_ms / 60_000;
-        let stat_card = |label: &'static str, val: String| {
-            container(
-                column![
-                    text(val).size(26).color(c.text_primary),
-                    text(label).size(12).color(c.text_secondary),
-                ]
-                .spacing(4),
-            )
-            .padding(16)
-            .width(Length::FillPortion(1))
-            .style(panel_style(c, c.surface_raised, 14.0))
+        let s = &self.stats;
+        let avail_w = self.stats_content_width();
+
+        let mut period_row = Row::new().spacing(6).align_y(Alignment::Center);
+        for range in StatsTimeRange::ALL {
+            let active = self.stats_range == range;
+            period_row = period_row.push(
+                button(text(range.label()).size(11))
+                    .padding([5, 11])
+                    .on_press(Message::SelectStatsRange(range))
+                    .style(chip_button_style(c, active)),
+            );
+        }
+        period_row = period_row.push(
+            button(ui_icon(IconKind::Refresh, 13.0, c.text_secondary))
+                .padding([6, 8])
+                .on_press(Message::RefreshStats)
+                .style(ghost_button_style(c, false)),
+        );
+
+        let header = row![
+            column![
+                text("Statistics").size(27).color(c.text_primary),
+                text(format!(
+                    "{} · {} plays across {} days",
+                    s.range_label, s.total_plays, s.active_days
+                ))
+                .size(12)
+                .color(c.text_secondary),
+            ]
+            .spacing(3),
+            horizontal_space(),
+            period_row,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        let mut tabs_row = Row::new().spacing(8).align_y(Alignment::Center);
+        for tab in StatsTab::ALL {
+            let active = self.stats_tab == tab;
+            let count_opt = match tab {
+                StatsTab::Overview => None,
+                StatsTab::Tracks => Some(s.rich_tracks.len()),
+                StatsTab::Artists => Some(s.rich_artists.len()),
+                StatsTab::Albums => Some(s.rich_albums.len()),
+                StatsTab::Genres => Some(s.rich_genres.len()),
+                StatsTab::History => Some(s.recent_plays.len()),
+            };
+            let label = match count_opt {
+                Some(n) if n > 0 => format!("{} ({n})", tab.label()),
+                _ => tab.label().to_string(),
+            };
+            tabs_row = tabs_row.push(
+                button(text(label).size(12))
+                    .padding([7, 13])
+                    .on_press(Message::SelectStatsTab(tab))
+                    .style(chip_button_style(c, active)),
+            );
+        }
+
+        let body: Element<'_, Message> = match self.stats_tab {
+            StatsTab::Overview => self.view_stats_overview(c, avail_w),
+            StatsTab::Tracks => self.view_stats_tracks_tab(c),
+            StatsTab::Artists => self.view_stats_artists_tab(c),
+            StatsTab::Albums => self.view_stats_albums_tab(c),
+            StatsTab::Genres => self.view_stats_genres_tab(c),
+            StatsTab::History => self.view_stats_history_tab(c),
         };
 
-        let summary_row = row![
-            stat_card("Total Plays", self.stats.total_plays.to_string()),
-            stat_card("Listening Time", format!("{total_mins} min")),
-            stat_card("Unique Artists", self.stats.unique_artists.to_string()),
-            stat_card("Unique Tracks", self.stats.unique_tracks.to_string()),
+        let content = column![
+            header,
+            scrollable(tabs_row)
+                .direction(scrollable::Direction::Horizontal(Default::default()))
+                .style(scrollable_style(c)),
+            body,
+        ]
+        .spacing(16)
+        .padding(Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 24.0,
+            left: 0.0,
+        });
+
+        scrollable(content)
+            .id(self.track_scroll_id.clone())
+            .on_scroll(Message::TrackListScrolled)
+            .style(scrollable_style(c))
+            .into()
+    }
+
+    fn stats_content_width(&self) -> f32 {
+        let rail_w = if self.rail_expanded {
+            self.prefs.lw_rail_width + 5.0
+        } else {
+            0.0
+        };
+        let panel_w = if self.right_panel != RightPanelKind::None {
+            self.prefs.lw_right_panel_width + 5.0
+        } else {
+            0.0
+        };
+        (self.window_size.width - rail_w - panel_w - 48.0).max(460.0)
+    }
+
+    fn view_stats_kpi_tile<'a>(
+        &'a self,
+        c: UiColors,
+        overline: &'a str,
+        value: String,
+        sub: String,
+    ) -> Element<'a, Message> {
+        container(
+            column![
+                text(overline).size(10).color(c.text_tertiary),
+                uni_text(value).size(24).color(c.text_primary),
+                uni_text(sub)
+                    .size(11)
+                    .color(c.text_secondary)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(5)
+            .clip(true),
+        )
+        .padding(14)
+        .width(Length::FillPortion(1))
+        .style(panel_style(c, c.surface_raised, 12.0))
+        .into()
+    }
+
+    fn view_stats_progress_bar(
+        &self,
+        c: UiColors,
+        ratio: f32,
+        height: f32,
+    ) -> Element<'_, Message> {
+        let pct = (ratio.clamp(0.0, 1.0) * 1000.0).round().max(1.0) as u16;
+        let fill_w = (pct.clamp(1, 1000)).max(8);
+        let rem_w = 1000u16.saturating_sub(fill_w);
+        let track_bg = Color {
+            a: 0.16,
+            ..c.outline_soft
+        };
+        let mut r = Row::new().spacing(0).height(Length::Fixed(height));
+        r = r.push(
+            container(Space::new(Length::Fill, Length::Fixed(height)))
+                .width(Length::FillPortion(fill_w))
+                .style(move |_| box_style(c.accent, Color::TRANSPARENT, height * 0.5)),
+        );
+        if rem_w > 0 {
+            r = r.push(
+                container(Space::new(Length::Fill, Length::Fixed(height)))
+                    .width(Length::FillPortion(rem_w))
+                    .style(move |_| box_style(Color::TRANSPARENT, Color::TRANSPARENT, 0.0)),
+            );
+        }
+        container(r)
+            .width(Length::Fill)
+            .height(Length::Fixed(height))
+            .clip(true)
+            .style(move |_| box_style(track_bg, Color::TRANSPARENT, height * 0.5))
+            .into()
+    }
+
+    fn view_stats_personality_card<'a>(
+        &'a self,
+        c: UiColors,
+        title: &'a str,
+        pct: usize,
+        sub: &'a str,
+    ) -> Element<'a, Message> {
+        let ratio = pct as f32 / 100.0;
+        container(
+            column![
+                row![
+                    uni_text(title).size(13).color(c.text_primary),
+                    horizontal_space(),
+                    text(format!("{pct}%")).size(12).color(c.accent),
+                ]
+                .align_y(Alignment::Center),
+                self.view_stats_progress_bar(c, ratio, 5.0),
+                uni_text(sub)
+                    .size(11)
+                    .color(c.text_secondary)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(7)
+            .clip(true),
+        )
+        .padding(12)
+        .width(Length::FillPortion(1))
+        .style(panel_style(c, c.surface, 10.0))
+        .into()
+    }
+
+    fn view_stats_overview(&self, c: UiColors, avail_w: f32) -> Element<'_, Message> {
+        let s = &self.stats;
+        let daily_avg_ms = if s.active_days > 0 {
+            s.total_duration_ms / s.active_days as i64
+        } else {
+            0
+        };
+        let streak_val = if s.current_streak_days == 1 {
+            "1 day".to_string()
+        } else {
+            format!("{} days", s.current_streak_days)
+        };
+        let discovery_pct = if s.unique_artists > 0 {
+            (s.new_artists_count * 100) / s.unique_artists
+        } else {
+            0
+        };
+        let peak_label = if s.total_plays > 0 {
+            format_hour_12(s.peak_hour)
+        } else {
+            "—".to_string()
+        };
+        let peak_phase = match s.peak_hour {
+            5..=11 => "Morning listener",
+            12..=16 => "Afternoon listener",
+            17..=21 => "Evening listener",
+            _ => "Night listener",
+        };
+
+        let kpi_row1 = row![
+            self.view_stats_kpi_tile(
+                c,
+                "TIME LISTENED",
+                format_stats_duration(s.total_duration_ms),
+                format!("{} active days · {} total tracks", s.active_days, s.total_plays),
+            ),
+            self.view_stats_kpi_tile(
+                c,
+                "PLAYS",
+                s.total_plays.to_string(),
+                format!("{} artists · {} tracks · {} albums", s.unique_artists, s.unique_tracks, s.unique_albums),
+            ),
+            self.view_stats_kpi_tile(
+                c,
+                "DAILY AVERAGE",
+                format_stats_duration(daily_avg_ms),
+                format!("{} active days of {}", s.active_days, s.window_days.max(1)),
+            ),
+            self.view_stats_kpi_tile(
+                c,
+                "STREAK",
+                streak_val,
+                format!("Longest: {} days", s.longest_streak_days),
+            ),
         ]
         .spacing(12);
 
-        let mut top_artists_col = Column::new().spacing(6);
-        top_artists_col = top_artists_col.push(text("Top Artists").size(16).color(c.text_primary));
-        for (i, (artist, cnt)) in self.stats.top_artists.iter().take(10).enumerate() {
-            top_artists_col = top_artists_col.push(
-                row![
-                    uni_text(format!("{}. {}", i + 1, artist)).size(13).color(c.text_primary),
-                    horizontal_space(),
-                    text(format!("{cnt} plays")).size(12).color(c.text_secondary),
-                ]
-            );
-        }
+        let kpi_row2 = row![
+            self.view_stats_kpi_tile(
+                c,
+                "DISCOVERY",
+                s.new_artists_count.to_string(),
+                format!("new artists ({discovery_pct}% new)"),
+            ),
+            self.view_stats_kpi_tile(
+                c,
+                "SESSIONS",
+                s.session_count.to_string(),
+                format!(
+                    "avg {:.1} tracks · longest {}",
+                    s.avg_tracks_per_session, s.longest_session_tracks
+                ),
+            ),
+            self.view_stats_kpi_tile(
+                c,
+                "PEAK HOUR",
+                peak_label.clone(),
+                format!("{peak_phase} · heaviest bucket"),
+            ),
+            self.view_stats_kpi_tile(
+                c,
+                "REPLAYS",
+                format!("{}%", s.replay_pct),
+                format!("of total plays ({} in top 5)", s.top5_plays),
+            ),
+        ]
+        .spacing(12);
 
-        let mut top_tracks_col = Column::new().spacing(6);
-        top_tracks_col = top_tracks_col.push(text("Top Tracks").size(16).color(c.text_primary));
-        for (i, (title, artist, cnt)) in self.stats.top_tracks.iter().take(10).enumerate() {
-            top_tracks_col = top_tracks_col.push(
+        // -- Listening Personality (4 cards) -------------------------------------
+        let p = &s.personality;
+        let personality_panel = container(
+            column![
                 row![
-                    uni_text(format!("{}. {} — {}", i + 1, title, artist))
-                        .size(13)
-                        .color(c.text_primary),
+                    text("Your listening personality").size(15).color(c.text_primary),
                     horizontal_space(),
-                    text(format!("{cnt}")).size(12).color(c.text_secondary),
+                    text(format!("based on {}", s.range_label))
+                        .size(11)
+                        .color(c.text_tertiary),
                 ]
-            );
-        }
-
-        let mut content = column![
-            text("Listening Stats").size(26).color(c.text_primary),
-            text("Tracked locally in SQLite (no external account required)")
-                .size(13)
-                .color(c.text_secondary),
-            summary_row,
-            row![
-                container(top_artists_col)
-                    .padding(16)
-                    .width(Length::FillPortion(1))
-                    .style(panel_style(c, c.surface_raised, 14.0)),
-                container(top_tracks_col)
-                    .padding(16)
-                    .width(Length::FillPortion(1))
-                    .style(panel_style(c, c.surface_raised, 14.0)),
+                .align_y(Alignment::Center),
+                row![
+                    self.view_stats_personality_card(c, "Explorer", p.explorer_pct, &p.explorer_sub),
+                    self.view_stats_personality_card(
+                        c,
+                        "Variety seeker",
+                        p.variety_pct,
+                        &p.variety_sub,
+                    ),
+                    self.view_stats_personality_card(c, &p.rhythm_title, p.rhythm_pct, &p.rhythm_sub),
+                    self.view_stats_personality_card(c, "Loyalist", p.loyalist_pct, &p.loyalist_sub),
+                ]
+                .spacing(10),
             ]
             .spacing(12),
-        ]
-        .spacing(16);
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(panel_style(c, c.surface_raised, 14.0));
 
-        if !self.prefs.is_listenbrainz_connected() {
-            content = content.push(
-                container(
-                    row![
+        // -- Listening Activity Bar Chart ----------------------------------------
+        let daily_slice: Vec<&(String, usize, i64)> = if s.daily_bars.len() > 30 {
+            s.daily_bars[s.daily_bars.len() - 30..].iter().collect()
+        } else {
+            s.daily_bars.iter().collect()
+        };
+        let max_val = daily_slice
+            .iter()
+            .map(|(_, cnt, dur)| {
+                if self.stats_activity_by_time {
+                    (*dur / 60_000).max(0) as usize
+                } else {
+                    *cnt
+                }
+            })
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        let bars_view: Element<'_, Message> = if daily_slice.is_empty() {
+            container(
+                text("Play songs to populate your daily listening activity.")
+                    .size(12)
+                    .color(c.text_tertiary),
+            )
+            .height(Length::Fixed(110.0))
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            let mut bars_row = Row::new().spacing(4).height(Length::Fixed(116.0));
+            let step = (daily_slice.len() / 10).max(1);
+            for (idx, (date_str, cnt, dur_ms)) in daily_slice.iter().enumerate() {
+                let val = if self.stats_activity_by_time {
+                    (*dur_ms / 60_000).max(0) as usize
+                } else {
+                    *cnt
+                };
+                let fill_p = ((val as f32 / max_val as f32) * 100.0)
+                    .round()
+                    .clamp(8.0, 100.0) as u16;
+                let gap_p = 100u16.saturating_sub(fill_p);
+                let selected = self.stats_selected_day.as_deref() == Some(date_str.as_str());
+                let bar_col = if selected {
+                    c.accent
+                } else if val == max_val && val > 0 {
+                    c.accent
+                } else {
+                    Color { a: 0.56, ..c.accent }
+                };
+                let short_day = date_str.get(5..).unwrap_or(date_str.as_str());
+                let show_lbl = idx % step == 0 || idx + 1 == daily_slice.len();
+                let mut bar_stack = Column::new().width(Length::Fill).height(Length::Fixed(92.0));
+                if gap_p > 0 {
+                    bar_stack = bar_stack.push(Space::new(Length::Fill, Length::FillPortion(gap_p)));
+                }
+                bar_stack = bar_stack.push(
+                    container(Space::new(Length::Fill, Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::FillPortion(fill_p))
+                        .style(move |_| {
+                            box_style(
+                                bar_col,
+                                if selected { Color::WHITE } else { Color::TRANSPARENT },
+                                4.0,
+                            )
+                        }),
+                );
+                let tip = format!(
+                    "{date_str}: {cnt} plays ({})",
+                    format_stats_duration(*dur_ms)
+                );
+                let bar_btn = tooltip(
+                    button(
                         column![
-                            text("ListenBrainz Cloud Stats & History").size(15).color(c.text_primary),
-                            text("Connect your ListenBrainz token in Settings -> Integrations to sync scrobbles, top artists/releases, and weekly playlists.")
-                                .size(12)
+                            bar_stack,
+                            text(if show_lbl { short_day } else { "" })
+                                .size(9)
+                                .color(c.text_tertiary),
+                        ]
+                        .spacing(4)
+                        .align_x(Alignment::Center),
+                    )
+                    .padding(1)
+                    .width(Length::Fill)
+                    .on_press(Message::SelectStatsDay(Some(date_str.clone())))
+                    .style(ghost_button_style(c, selected)),
+                    container(text(tip).size(11).color(c.text_primary)).padding([4, 8]),
+                    tooltip::Position::Top,
+                )
+                .style(modal_style(c, 8.0));
+                bars_row = bars_row.push(container(bar_btn).width(Length::FillPortion(1)));
+            }
+            bars_row.into()
+        };
+
+        let mut activity_col = Column::new().spacing(12).push(
+            row![
+                column![
+                    text("Listening activity").size(15).color(c.text_primary),
+                    text("by day · click any bar to inspect")
+                        .size(11)
+                        .color(c.text_tertiary),
+                ]
+                .spacing(2),
+                horizontal_space(),
+                button(text("Time").size(11))
+                    .padding([4, 10])
+                    .on_press(Message::ToggleStatsActivityMetric)
+                    .style(chip_button_style(c, self.stats_activity_by_time)),
+                button(text("Plays").size(11))
+                    .padding([4, 10])
+                    .on_press(Message::ToggleStatsActivityMetric)
+                    .style(chip_button_style(c, !self.stats_activity_by_time)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+        activity_col = activity_col.push(bars_view);
+        if let Some(ref day) = self.stats_selected_day {
+            let mut day_list = Column::new().spacing(4);
+            day_list = day_list.push(
+                row![
+                    text(format!(
+                        "Played on {day} ({})",
+                        self.stats_selected_day_plays.len()
+                    ))
+                    .size(12)
+                    .color(c.text_primary),
+                    horizontal_space(),
+                    close_icon_btn(c, Message::SelectStatsDay(None)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            for p in self.stats_selected_day_plays.iter().take(6) {
+                day_list = day_list.push(
+                    button(
+                        row![
+                            uni_text(&p.title).size(12).color(c.text_primary),
+                            text("·").size(12).color(c.text_tertiary),
+                            uni_text(&p.artist).size(11).color(c.text_secondary),
+                            horizontal_space(),
+                            text(format_clock_12(&p.time_label))
+                                .size(11)
+                                .color(c.text_tertiary),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .on_press(Message::PlayStatsTrack {
+                        title: p.title.clone(),
+                        artist: p.artist.clone(),
+                        album: p.album.clone(),
+                        artwork_url: p.artwork_url.clone(),
+                        video_id: String::new(),
+                    })
+                    .style(ghost_button_style(c, false)),
+                );
+            }
+            activity_col = activity_col.push(
+                container(day_list)
+                    .padding(10)
+                    .style(panel_style(c, c.surface, 10.0)),
+            );
+        }
+
+        let activity_card = container(activity_col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(panel_style(c, c.surface_raised, 14.0));
+
+        // -- Listening Clock (7x24) + Time of Day (24h) --------------------------
+        let clock_card = container(self.view_stats_clock_grid(c))
+            .padding(16)
+            .width(Length::FillPortion(3))
+            .style(panel_style(c, c.surface_raised, 14.0));
+
+        let time_of_day_card = container(self.view_stats_time_of_day(c, &peak_label))
+            .padding(16)
+            .width(Length::FillPortion(2))
+            .style(panel_style(c, c.surface_raised, 14.0));
+
+        let clock_row: Element<'_, Message> = if avail_w >= 860.0 {
+            row![clock_card, time_of_day_card]
+                .spacing(12)
+                .align_y(Alignment::Start)
+                .into()
+        } else {
+            column![
+                container(self.view_stats_clock_grid(c))
+                    .padding(16)
+                    .width(Length::Fill)
+                    .style(panel_style(c, c.surface_raised, 14.0)),
+                container(self.view_stats_time_of_day(c, &peak_label))
+                    .padding(16)
+                    .width(Length::Fill)
+                    .style(panel_style(c, c.surface_raised, 14.0)),
+            ]
+            .spacing(12)
+            .into()
+        };
+
+        // -- Past Year Heatmap (52 weeks x 7 days) -------------------------------
+        let year_card = container(self.view_stats_year_grid(c))
+            .padding(16)
+            .width(Length::Fill)
+            .style(panel_style(c, c.surface_raised, 14.0));
+
+        // -- 4 Spotlight Cards ---------------------------------------------------
+        let spot_artist = s.rich_artists.first();
+        let spot_track = s.rich_tracks.first();
+        let spot_album = s.rich_albums.first();
+        let spot_discovery = s.new_artists.first();
+
+        let spotlight_row = row![
+            self.view_stats_spotlight_card(
+                c,
+                "MOST PLAYED ARTIST",
+                spot_artist.map(|a| a.name.as_str()).unwrap_or("—"),
+                spot_artist
+                    .map(|a| format!("{} plays · {}", a.plays, format_stats_duration(a.duration_ms)))
+                    .unwrap_or_else(|| "No plays yet".into()),
+                spot_artist.map(|a| a.artwork_url.as_str()).unwrap_or(""),
+                true,
+                spot_artist.map(|a| Message::OpenStatsArtist(a.name.clone())),
+            ),
+            self.view_stats_spotlight_card(
+                c,
+                "TOP SONG",
+                spot_track.map(|t| t.title.as_str()).unwrap_or("—"),
+                spot_track
+                    .map(|t| format!("{} · {} plays", t.artist, t.plays))
+                    .unwrap_or_else(|| "No plays yet".into()),
+                spot_track.map(|t| t.artwork_url.as_str()).unwrap_or(""),
+                false,
+                spot_track.map(|t| Message::PlayStatsTrack {
+                    title: t.title.clone(),
+                    artist: t.artist.clone(),
+                    album: t.album.clone(),
+                    artwork_url: t.artwork_url.clone(),
+                    video_id: t.video_id.clone(),
+                }),
+            ),
+            self.view_stats_spotlight_card(
+                c,
+                "TOP ALBUM",
+                spot_album.map(|a| a.name.as_str()).unwrap_or("—"),
+                spot_album
+                    .map(|a| format!("{} · {} plays", a.artist, a.plays))
+                    .unwrap_or_else(|| "No album plays yet".into()),
+                spot_album.map(|a| a.artwork_url.as_str()).unwrap_or(""),
+                false,
+                spot_album.map(|a| Message::OpenStatsAlbum {
+                    album: a.name.clone(),
+                    artist: a.artist.clone(),
+                }),
+            ),
+            self.view_stats_spotlight_card(
+                c,
+                "NEW DISCOVERY",
+                spot_discovery.map(|a| a.name.as_str()).unwrap_or("—"),
+                spot_discovery
+                    .map(|a| format!("First discovered · {} plays", a.plays))
+                    .unwrap_or_else(|| "Listen to a new artist".into()),
+                spot_discovery.map(|a| a.artwork_url.as_str()).unwrap_or(""),
+                true,
+                spot_discovery.map(|a| Message::OpenStatsArtist(a.name.clone())),
+            ),
+        ]
+        .spacing(12);
+
+        // -- Top Tracks + Top Artists Previews (1..8) ----------------------------
+        let mut tracks_prev = Column::new().spacing(6).push(
+            row![
+                text("Top tracks").size(16).color(c.text_primary),
+                horizontal_space(),
+                button(text("See all >").size(12).color(c.text_secondary))
+                    .padding([4, 8])
+                    .on_press(Message::SelectStatsTab(StatsTab::Tracks))
+                    .style(ghost_button_style(c, false)),
+            ]
+            .align_y(Alignment::Center),
+        );
+        if s.rich_tracks.is_empty() {
+            tracks_prev = tracks_prev.push(
+                text("Play songs to rank your top tracks.")
+                    .size(12)
+                    .color(c.text_tertiary),
+            );
+        } else {
+            for (idx, t) in s.rich_tracks.iter().take(8).enumerate() {
+                tracks_prev = tracks_prev.push(
+                    button(
+                        row![
+                            container(text(format!("{}", idx + 1)).size(12).color(c.text_secondary))
+                                .width(Length::Fixed(20.0)),
+                            self.artwork_widget(c, &t.artwork_url, 34.0),
+                            column![
+                                uni_text(&t.title)
+                                    .size(13)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                                uni_text(&t.artist)
+                                    .size(11)
+                                    .color(c.text_secondary)
+                                    .wrapping(Wrapping::None),
+                            ]
+                            .spacing(1)
+                            .width(Length::Fill)
+                            .clip(true),
+                            text(format!("{} plays", t.plays))
+                                .size(11)
                                 .color(c.text_secondary),
                         ]
-                        .spacing(3)
-                        .width(Length::Fill),
-                        button(text("Connect ListenBrainz").size(12))
-                            .padding([8, 14])
-                            .on_press(Message::OpenSettingsSection(SettingsSection::Integrations))
-                            .style(pill_button_style(c, true)),
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 6])
+                    .on_press(Message::PlayStatsTrack {
+                        title: t.title.clone(),
+                        artist: t.artist.clone(),
+                        album: t.album.clone(),
+                        artwork_url: t.artwork_url.clone(),
+                        video_id: t.video_id.clone(),
+                    })
+                    .style(ghost_button_style(c, false)),
+                );
+            }
+        }
+
+        let mut artists_prev = Column::new().spacing(6).push(
+            row![
+                text("Top artists").size(16).color(c.text_primary),
+                horizontal_space(),
+                button(text("See all >").size(12).color(c.text_secondary))
+                    .padding([4, 8])
+                    .on_press(Message::SelectStatsTab(StatsTab::Artists))
+                    .style(ghost_button_style(c, false)),
+            ]
+            .align_y(Alignment::Center),
+        );
+        if s.rich_artists.is_empty() {
+            artists_prev = artists_prev.push(
+                text("Play songs to rank your top artists.")
+                    .size(12)
+                    .color(c.text_tertiary),
+            );
+        } else {
+            for (idx, a) in s.rich_artists.iter().take(8).enumerate() {
+                artists_prev = artists_prev.push(
+                    button(
+                        row![
+                            container(text(format!("{}", idx + 1)).size(12).color(c.text_secondary))
+                                .width(Length::Fixed(20.0)),
+                            self.circular_artwork_widget(c, &a.artwork_url, 34.0),
+                            column![
+                                uni_text(&a.name)
+                                    .size(13)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                                text(format!("{} tracks", a.track_count))
+                                    .size(11)
+                                    .color(c.text_secondary),
+                            ]
+                            .spacing(1)
+                            .width(Length::Fill)
+                            .clip(true),
+                            text(format!("{} plays", a.plays))
+                                .size(11)
+                                .color(c.text_secondary),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 6])
+                    .on_press(Message::OpenStatsArtist(a.name.clone()))
+                    .style(ghost_button_style(c, false)),
+                );
+            }
+        }
+
+        let top_lists_row = row![
+            container(tracks_prev)
+                .padding(16)
+                .width(Length::FillPortion(1))
+                .style(panel_style(c, c.surface_raised, 14.0)),
+            container(artists_prev)
+                .padding(16)
+                .width(Length::FillPortion(1))
+                .style(panel_style(c, c.surface_raised, 14.0)),
+        ]
+        .spacing(12);
+
+        // -- Top Genres (2 columns) ----------------------------------------------
+        let max_g_plays = s.rich_genres.first().map(|g| g.plays).unwrap_or(1).max(1);
+        let mut g_left = Column::new().spacing(10).width(Length::FillPortion(1));
+        let mut g_right = Column::new().spacing(10).width(Length::FillPortion(1));
+        for (i, g) in s.rich_genres.iter().take(6).enumerate() {
+            let ratio = g.plays as f32 / max_g_plays as f32;
+            let row_btn = button(
+                column![
+                    row![
+                        uni_text(format!("{}. {}", i + 1, g.name))
+                            .size(13)
+                            .color(c.text_primary),
+                        horizontal_space(),
+                        text(format!("{}%", g.share_pct))
+                            .size(12)
+                            .color(c.text_secondary),
+                    ]
+                    .align_y(Alignment::Center),
+                    self.view_stats_progress_bar(c, ratio, 5.0),
+                    uni_text(g.artists.join(", "))
+                        .size(11)
+                        .color(c.text_tertiary)
+                        .wrapping(Wrapping::None),
+                ]
+                .spacing(5)
+                .clip(true),
+            )
+            .width(Length::Fill)
+            .padding([6, 8])
+            .on_press(Message::PlayStatsGenre(g.name.clone()))
+            .style(ghost_button_style(c, false));
+            if i % 2 == 0 {
+                g_left = g_left.push(row_btn);
+            } else {
+                g_right = g_right.push(row_btn);
+            }
+        }
+        let genres_card = container(
+            column![
+                row![
+                    text("Top genres").size(16).color(c.text_primary),
+                    horizontal_space(),
+                    button(text("See all >").size(12).color(c.text_secondary))
+                        .padding([4, 8])
+                        .on_press(Message::SelectStatsTab(StatsTab::Genres))
+                        .style(ghost_button_style(c, false)),
+                ]
+                .align_y(Alignment::Center),
+                if s.rich_genres.is_empty() {
+                    Element::from(
+                        text("Genres will appear as your local history grows.")
+                            .size(12)
+                            .color(c.text_tertiary),
+                    )
+                } else {
+                    row![g_left, g_right].spacing(18).into()
+                },
+            ]
+            .spacing(12),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(panel_style(c, c.surface_raised, 14.0));
+
+        // -- Top Albums Horizontal Shelf -----------------------------------------
+        let mut album_cards = Row::new().spacing(12);
+        for (i, al) in s.rich_albums.iter().take(12).enumerate() {
+            album_cards = album_cards.push(
+                button(
+                    column![
+                        self.artwork_widget(c, &al.artwork_url, 128.0),
+                        uni_text(format!("#{} {}", i + 1, al.name))
+                            .size(12)
+                            .color(c.text_primary)
+                            .wrapping(Wrapping::None),
+                        uni_text(format!("{} · {} plays", al.artist, al.plays))
+                            .size(11)
+                            .color(c.text_secondary)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(6)
+                    .width(Length::Fixed(132.0))
+                    .clip(true),
+                )
+                .padding(8)
+                .on_press(Message::OpenStatsAlbum {
+                    album: al.name.clone(),
+                    artist: al.artist.clone(),
+                })
+                .style(card_button_style(c)),
+            );
+        }
+        let albums_card = container(
+            column![
+                row![
+                    text("Top albums").size(16).color(c.text_primary),
+                    horizontal_space(),
+                    button(text("See all >").size(12).color(c.text_secondary))
+                        .padding([4, 8])
+                        .on_press(Message::SelectStatsTab(StatsTab::Albums))
+                        .style(ghost_button_style(c, false)),
+                ]
+                .align_y(Alignment::Center),
+                if s.rich_albums.is_empty() {
+                    Element::from(
+                        text("Album plays will appear here.")
+                            .size(12)
+                            .color(c.text_tertiary),
+                    )
+                } else {
+                    scrollable(album_cards)
+                        .direction(scrollable::Direction::Horizontal(Default::default()))
+                        .style(scrollable_style(c))
+                        .into()
+                },
+            ]
+            .spacing(12),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(panel_style(c, c.surface_raised, 14.0));
+
+        // -- Bottom Row: New Discoveries + Recently Played -----------------------
+        let mut disc_col = Column::new().spacing(10).push(
+            row![
+                text("New discoveries").size(16).color(c.text_primary),
+                horizontal_space(),
+                text(format!("{} artists", s.new_artists_count))
+                    .size(11)
+                    .color(c.text_tertiary),
+            ]
+            .align_y(Alignment::Center),
+        );
+        if s.new_artists.is_empty() {
+            disc_col = disc_col.push(
+                text("Newly played artists in this period appear here.")
+                    .size(12)
+                    .color(c.text_tertiary),
+            );
+        } else {
+            let mut d_grid = Column::new().spacing(10);
+            for chunk in s.new_artists.iter().take(12).collect::<Vec<_>>().chunks(4) {
+                let mut r = Row::new().spacing(10);
+                for a in chunk {
+                    r = r.push(
+                        button(
+                            column![
+                                self.circular_artwork_widget(c, &a.artwork_url, 56.0),
+                                uni_text(&a.name)
+                                    .size(11)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                            ]
+                            .spacing(5)
+                            .align_x(Alignment::Center)
+                            .width(Length::FillPortion(1))
+                            .clip(true),
+                        )
+                        .padding(6)
+                        .width(Length::FillPortion(1))
+                        .on_press(Message::OpenStatsArtist(a.name.clone()))
+                        .style(ghost_button_style(c, false)),
+                    );
+                }
+                d_grid = d_grid.push(r);
+            }
+            disc_col = disc_col.push(d_grid);
+        }
+
+        let mut recent_col = Column::new().spacing(6).push(
+            row![
+                text("Recently played").size(16).color(c.text_primary),
+                horizontal_space(),
+                button(text("Full history >").size(12).color(c.text_secondary))
+                    .padding([4, 8])
+                    .on_press(Message::SelectStatsTab(StatsTab::History))
+                    .style(ghost_button_style(c, false)),
+            ]
+            .align_y(Alignment::Center),
+        );
+        if s.recent_plays.is_empty() {
+            recent_col = recent_col.push(
+                text("Recent plays will appear here.")
+                    .size(12)
+                    .color(c.text_tertiary),
+            );
+        } else {
+            for p in s.recent_plays.iter().take(8) {
+                recent_col = recent_col.push(
+                    button(
+                        row![
+                            self.artwork_widget(c, &p.artwork_url, 32.0),
+                            column![
+                                uni_text(&p.title)
+                                    .size(12)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                                uni_text(&p.artist)
+                                    .size(11)
+                                    .color(c.text_secondary)
+                                    .wrapping(Wrapping::None),
+                            ]
+                            .spacing(1)
+                            .width(Length::Fill)
+                            .clip(true),
+                            text(format_relative_ms(p.played_at_millis))
+                                .size(11)
+                                .color(c.text_tertiary),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .on_press(Message::PlayStatsTrack {
+                        title: p.title.clone(),
+                        artist: p.artist.clone(),
+                        album: p.album.clone(),
+                        artwork_url: p.artwork_url.clone(),
+                        video_id: String::new(),
+                    })
+                    .style(ghost_button_style(c, false)),
+                );
+            }
+        }
+
+        let bottom_row = row![
+            container(disc_col)
+                .padding(16)
+                .width(Length::FillPortion(1))
+                .style(panel_style(c, c.surface_raised, 14.0)),
+            container(recent_col)
+                .padding(16)
+                .width(Length::FillPortion(1))
+                .style(panel_style(c, c.surface_raised, 14.0)),
+        ]
+        .spacing(12);
+
+        column![
+            kpi_row1,
+            kpi_row2,
+            personality_panel,
+            activity_card,
+            clock_row,
+            year_card,
+            spotlight_row,
+            top_lists_row,
+            genres_card,
+            albums_card,
+            bottom_row,
+            self.view_stats_listenbrainz(c),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn view_stats_spotlight_card<'a>(
+        &'a self,
+        c: UiColors,
+        tag: &'a str,
+        title: &'a str,
+        sub: String,
+        art_url: &'a str,
+        circular: bool,
+        on_press: Option<Message>,
+    ) -> Element<'a, Message> {
+        let art = if circular {
+            self.circular_artwork_widget(c, art_url, 48.0)
+        } else {
+            self.artwork_widget(c, art_url, 48.0)
+        };
+        let inner = row![
+            art,
+            column![
+                text(tag).size(9).color(c.accent),
+                uni_text(title)
+                    .size(14)
+                    .color(c.text_primary)
+                    .wrapping(Wrapping::None),
+                uni_text(sub)
+                    .size(11)
+                    .color(c.text_secondary)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(3)
+            .width(Length::Fill)
+            .clip(true),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        if let Some(msg) = on_press {
+            button(inner)
+                .padding(12)
+                .width(Length::FillPortion(1))
+                .on_press(msg)
+                .style(card_button_style(c))
+                .into()
+        } else {
+            container(inner)
+                .padding(12)
+                .width(Length::FillPortion(1))
+                .style(panel_style(c, c.surface_raised, 12.0))
+                .into()
+        }
+    }
+
+    fn view_stats_clock_grid(&self, c: UiColors) -> Element<'_, Message> {
+        let grid = &self.stats.clock_grid;
+        let max_cell = grid
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+        let mut col = Column::new().spacing(8).push(
+            row![
+                text("Listening clock").size(15).color(c.text_primary),
+                text("when you listen")
+                    .size(11)
+                    .color(c.text_tertiary),
+                horizontal_space(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        let mut hdr = Row::new().spacing(2).push(Space::new(Length::Fixed(30.0), Length::Fixed(12.0)));
+        for h in 0..24 {
+            let lbl = if h % 4 == 0 {
+                format!("{h}")
+            } else {
+                String::new()
+            };
+            hdr = hdr.push(
+                container(text(lbl).size(9).color(c.text_tertiary))
+                    .width(Length::FillPortion(1))
+                    .align_x(Alignment::Center),
+            );
+        }
+        col = col.push(hdr);
+
+        for (d_idx, day) in day_names.iter().enumerate() {
+            let mut r = Row::new().spacing(2).align_y(Alignment::Center);
+            r = r.push(
+                container(text(*day).size(10).color(c.text_secondary))
+                    .width(Length::Fixed(30.0)),
+            );
+            for h in 0..24 {
+                let cnt = grid[d_idx][h];
+                let cell_bg = if cnt == 0 {
+                    Color {
+                        a: 0.14,
+                        ..c.outline_soft
+                    }
+                } else {
+                    let t = (cnt as f32 / max_cell as f32).clamp(0.18, 1.0);
+                    Color {
+                        a: 0.25 + 0.72 * t,
+                        ..c.accent
+                    }
+                };
+                let tip = format!("{day} {hr}: {cnt} plays", hr = format_hour_12(h as u8));
+                let cell = tooltip(
+                    container(Space::new(Length::Fill, Length::Fixed(16.0)))
+                        .width(Length::FillPortion(1))
+                        .style(move |_| box_style(cell_bg, Color::TRANSPARENT, 3.0)),
+                    container(text(tip).size(11).color(c.text_primary)).padding([4, 8]),
+                    tooltip::Position::Top,
+                )
+                .style(modal_style(c, 8.0));
+                r = r.push(container(cell).width(Length::FillPortion(1)));
+            }
+            col = col.push(r);
+        }
+        col.into()
+    }
+
+    fn view_stats_time_of_day(&self, c: UiColors, peak_label: &str) -> Element<'_, Message> {
+        let hourly = &self.stats.hourly;
+        let max_hr = hourly.iter().map(|(_, v)| *v).max().unwrap_or(1).max(1);
+        let mut col = Column::new().spacing(10).push(
+            row![
+                text("Time of day").size(15).color(c.text_primary),
+                horizontal_space(),
+                text(format!("peaks at {peak_label}"))
+                    .size(11)
+                    .color(c.text_tertiary),
+            ]
+            .align_y(Alignment::Center),
+        );
+
+        let buckets = [
+            ("Morning (6a–12p)", 6usize..12),
+            ("Afternoon (12p–5p)", 12..17),
+            ("Evening (5p–10p)", 17..22),
+            ("Night (10p–6a)", 0..6),
+        ];
+        let mut bars = Column::new().spacing(8);
+        for (idx, (label, range)) in buckets.iter().enumerate() {
+            let sum: usize = if idx == 3 {
+                hourly[22..24].iter().chain(hourly[0..6].iter()).map(|(_, v)| *v).sum()
+            } else {
+                hourly[range.clone()].iter().map(|(_, v)| *v).sum()
+            };
+            let _ = max_hr;
+            let total = self.stats.total_plays.max(1);
+            let ratio = sum as f32 / total as f32;
+            bars = bars.push(
+                column![
+                    row![
+                        text(*label).size(11).color(c.text_secondary),
+                        horizontal_space(),
+                        text(format!("{sum} plays")).size(11).color(c.text_tertiary),
+                    ],
+                    self.view_stats_progress_bar(c, ratio, 7.0),
+                ]
+                .spacing(4),
+            );
+        }
+        col = col.push(bars);
+        col.into()
+    }
+
+    fn view_stats_year_grid(&self, c: UiColors) -> Element<'_, Message> {
+        let s = &self.stats;
+        let max_day = s.year_max_day.max(1);
+        let mut weeks_row = Row::new().spacing(2);
+        for week in s.year_grid.chunks(7) {
+            let mut week_col = Column::new().spacing(2).width(Length::FillPortion(1));
+            for (date_str, cnt) in week {
+                let bg = if *cnt == 0 {
+                    Color {
+                        a: 0.14,
+                        ..c.outline_soft
+                    }
+                } else {
+                    let ratio = (*cnt as f32 / max_day as f32).clamp(0.18, 1.0);
+                    Color {
+                        a: 0.25 + 0.72 * ratio,
+                        ..c.accent
+                    }
+                };
+                let tip = format!("{date_str}: {cnt} plays");
+                let cell = tooltip(
+                    container(Space::new(Length::Fill, Length::Fixed(10.0)))
+                        .width(Length::Fill)
+                        .style(move |_| box_style(bg, Color::TRANSPARENT, 2.0)),
+                    container(text(tip).size(11).color(c.text_primary)).padding([4, 8]),
+                    tooltip::Position::Top,
+                )
+                .style(modal_style(c, 8.0));
+                week_col = week_col.push(cell);
+            }
+            weeks_row = weeks_row.push(week_col);
+        }
+
+        column![
+            row![
+                text("Past year").size(15).color(c.text_primary),
+                text(format!(
+                    "{} plays on {} days · max {} in a day",
+                    s.year_total_plays, s.year_active_days, s.year_max_day
+                ))
+                .size(11)
+                .color(c.text_tertiary),
+                horizontal_space(),
+                text("Less").size(10).color(c.text_tertiary),
+                container(Space::new(Length::Fixed(10.0), Length::Fixed(10.0)))
+                    .style(move |_| box_style(Color { a: 0.14, ..c.outline_soft }, Color::TRANSPARENT, 2.0)),
+                container(Space::new(Length::Fixed(10.0), Length::Fixed(10.0)))
+                    .style(move |_| box_style(Color { a: 0.50, ..c.accent }, Color::TRANSPARENT, 2.0)),
+                container(Space::new(Length::Fixed(10.0), Length::Fixed(10.0)))
+                    .style(move |_| box_style(c.accent, Color::TRANSPARENT, 2.0)),
+                text("More").size(10).color(c.text_tertiary),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            weeks_row,
+        ]
+        .spacing(10)
+        .into()
+    }
+
+    fn view_stats_toolbar<'a>(&'a self, c: UiColors, placeholder: &'a str) -> Element<'a, Message> {
+        let mut r = row![
+            text_input(placeholder, &self.stats_search)
+                .on_input(Message::StatsSearchChanged)
+                .padding(9)
+                .width(Length::Fixed(260.0))
+                .style(input_style(c)),
+            horizontal_space(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        for sort in StatsSort::ALL {
+            r = r.push(
+                button(text(sort.label()).size(11))
+                    .padding([5, 11])
+                    .on_press(Message::SetStatsSort(sort))
+                    .style(chip_button_style(c, self.stats_sort == sort)),
+            );
+        }
+        r.into()
+    }
+
+    fn view_stats_tracks_tab(&self, c: UiColors) -> Element<'_, Message> {
+        let q = self.stats_search.trim().to_lowercase();
+        let mut rows: Vec<&TrackStatRow> = self
+            .stats
+            .rich_tracks
+            .iter()
+            .filter(|t| {
+                q.is_empty()
+                    || t.title.to_lowercase().contains(&q)
+                    || t.artist.to_lowercase().contains(&q)
+                    || t.album.to_lowercase().contains(&q)
+            })
+            .collect();
+        match self.stats_sort {
+            StatsSort::Plays => rows.sort_by(|a, b| b.plays.cmp(&a.plays)),
+            StatsSort::Time => rows.sort_by(|a, b| b.duration_ms.cmp(&a.duration_ms)),
+            StatsSort::Recent => rows.sort_by(|a, b| b.last_played_millis.cmp(&a.last_played_millis)),
+            StatsSort::AZ => rows.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+        }
+
+        let max_plays = rows.iter().map(|r| r.plays).max().unwrap_or(1).max(1);
+        let mut col = Column::new().spacing(10).push(self.view_stats_toolbar(c, "Filter tracks..."));
+        if rows.is_empty() {
+            col = col.push(
+                text("No matching tracks in this time window.")
+                    .size(13)
+                    .color(c.text_secondary),
+            );
+        } else {
+            for (idx, t) in rows.iter().take(60).enumerate() {
+                let ratio = t.plays as f32 / max_plays as f32;
+                col = col.push(
+                    button(
+                        row![
+                            container(text(format!("{}", idx + 1)).size(12).color(c.text_secondary))
+                                .width(Length::Fixed(26.0)),
+                            self.artwork_widget(c, &t.artwork_url, 40.0),
+                            column![
+                                uni_text(&t.title)
+                                    .size(13)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                                uni_text(if t.album.is_empty() {
+                                    t.artist.clone()
+                                } else {
+                                    format!("{} · {}", t.artist, t.album)
+                                })
+                                .size(11)
+                                .color(c.text_secondary)
+                                .wrapping(Wrapping::None),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill)
+                            .clip(true),
+                            container(
+                                text(format_relative_ms(t.last_played_millis))
+                                    .size(11)
+                                    .color(c.text_tertiary),
+                            )
+                            .width(Length::Fixed(72.0))
+                            .align_x(Alignment::End),
+                            container(
+                                text(format_stats_duration(t.duration_ms))
+                                    .size(11)
+                                    .color(c.text_secondary),
+                            )
+                            .width(Length::Fixed(64.0))
+                            .align_x(Alignment::End),
+                            container(self.view_stats_progress_bar(c, ratio, 5.0))
+                                .width(Length::Fixed(86.0)),
+                            container(
+                                text(format!("{} plays", t.plays))
+                                    .size(12)
+                                    .color(c.text_primary),
+                            )
+                            .width(Length::Fixed(68.0))
+                            .align_x(Alignment::End),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .on_press(Message::PlayStatsTrack {
+                        title: t.title.clone(),
+                        artist: t.artist.clone(),
+                        album: t.album.clone(),
+                        artwork_url: t.artwork_url.clone(),
+                        video_id: t.video_id.clone(),
+                    })
+                    .style(track_row_button_style(c, false)),
+                );
+            }
+        }
+        container(col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(panel_style(c, c.surface_raised, 14.0))
+            .into()
+    }
+
+    fn view_stats_artists_tab(&self, c: UiColors) -> Element<'_, Message> {
+        let q = self.stats_search.trim().to_lowercase();
+        let mut rows: Vec<&ArtistStatRow> = self
+            .stats
+            .rich_artists
+            .iter()
+            .filter(|a| q.is_empty() || a.name.to_lowercase().contains(&q))
+            .collect();
+        match self.stats_sort {
+            StatsSort::Plays => rows.sort_by(|a, b| b.plays.cmp(&a.plays)),
+            StatsSort::Time => rows.sort_by(|a, b| b.duration_ms.cmp(&a.duration_ms)),
+            StatsSort::Recent => rows.sort_by(|a, b| b.last_played_millis.cmp(&a.last_played_millis)),
+            StatsSort::AZ => rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        }
+
+        let max_plays = rows.iter().map(|r| r.plays).max().unwrap_or(1).max(1);
+        let mut col = Column::new().spacing(10).push(self.view_stats_toolbar(c, "Filter artists..."));
+        if rows.is_empty() {
+            col = col.push(
+                text("No matching artists in this time window.")
+                    .size(13)
+                    .color(c.text_secondary),
+            );
+        } else {
+            for (idx, a) in rows.iter().take(60).enumerate() {
+                let ratio = a.plays as f32 / max_plays as f32;
+                col = col.push(
+                    button(
+                        row![
+                            container(text(format!("{}", idx + 1)).size(12).color(c.text_secondary))
+                                .width(Length::Fixed(26.0)),
+                            self.circular_artwork_widget(c, &a.artwork_url, 40.0),
+                            column![
+                                uni_text(&a.name)
+                                    .size(13)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                                text(format!("{} unique tracks", a.track_count))
+                                    .size(11)
+                                    .color(c.text_secondary),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill)
+                            .clip(true),
+                            container(
+                                text(format_relative_ms(a.last_played_millis))
+                                    .size(11)
+                                    .color(c.text_tertiary),
+                            )
+                            .width(Length::Fixed(72.0))
+                            .align_x(Alignment::End),
+                            container(
+                                text(format_stats_duration(a.duration_ms))
+                                    .size(11)
+                                    .color(c.text_secondary),
+                            )
+                            .width(Length::Fixed(64.0))
+                            .align_x(Alignment::End),
+                            container(self.view_stats_progress_bar(c, ratio, 5.0))
+                                .width(Length::Fixed(86.0)),
+                            container(
+                                text(format!("{} plays", a.plays))
+                                    .size(12)
+                                    .color(c.text_primary),
+                            )
+                            .width(Length::Fixed(68.0))
+                            .align_x(Alignment::End),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .on_press(Message::OpenStatsArtist(a.name.clone()))
+                    .style(track_row_button_style(c, false)),
+                );
+            }
+        }
+        container(col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(panel_style(c, c.surface_raised, 14.0))
+            .into()
+    }
+
+    fn view_stats_albums_tab(&self, c: UiColors) -> Element<'_, Message> {
+        let q = self.stats_search.trim().to_lowercase();
+        let mut rows: Vec<&AlbumStatRow> = self
+            .stats
+            .rich_albums
+            .iter()
+            .filter(|a| {
+                q.is_empty()
+                    || a.name.to_lowercase().contains(&q)
+                    || a.artist.to_lowercase().contains(&q)
+            })
+            .collect();
+        match self.stats_sort {
+            StatsSort::Plays => rows.sort_by(|a, b| b.plays.cmp(&a.plays)),
+            StatsSort::Time => rows.sort_by(|a, b| b.duration_ms.cmp(&a.duration_ms)),
+            StatsSort::Recent => rows.sort_by(|a, b| b.last_played_millis.cmp(&a.last_played_millis)),
+            StatsSort::AZ => rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        }
+
+        let max_plays = rows.iter().map(|r| r.plays).max().unwrap_or(1).max(1);
+        let mut col = Column::new().spacing(10).push(self.view_stats_toolbar(c, "Filter albums..."));
+        if rows.is_empty() {
+            col = col.push(
+                text("No matching albums in this time window.")
+                    .size(13)
+                    .color(c.text_secondary),
+            );
+        } else {
+            for (idx, al) in rows.iter().take(60).enumerate() {
+                let ratio = al.plays as f32 / max_plays as f32;
+                col = col.push(
+                    button(
+                        row![
+                            container(text(format!("{}", idx + 1)).size(12).color(c.text_secondary))
+                                .width(Length::Fixed(26.0)),
+                            self.artwork_widget(c, &al.artwork_url, 40.0),
+                            column![
+                                uni_text(&al.name)
+                                    .size(13)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                                uni_text(&al.artist)
+                                    .size(11)
+                                    .color(c.text_secondary)
+                                    .wrapping(Wrapping::None),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill)
+                            .clip(true),
+                            container(
+                                text(format_relative_ms(al.last_played_millis))
+                                    .size(11)
+                                    .color(c.text_tertiary),
+                            )
+                            .width(Length::Fixed(72.0))
+                            .align_x(Alignment::End),
+                            container(
+                                text(format_stats_duration(al.duration_ms))
+                                    .size(11)
+                                    .color(c.text_secondary),
+                            )
+                            .width(Length::Fixed(64.0))
+                            .align_x(Alignment::End),
+                            container(self.view_stats_progress_bar(c, ratio, 5.0))
+                                .width(Length::Fixed(86.0)),
+                            container(
+                                text(format!("{} plays", al.plays))
+                                    .size(12)
+                                    .color(c.text_primary),
+                            )
+                            .width(Length::Fixed(68.0))
+                            .align_x(Alignment::End),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .on_press(Message::OpenStatsAlbum {
+                        album: al.name.clone(),
+                        artist: al.artist.clone(),
+                    })
+                    .style(track_row_button_style(c, false)),
+                );
+            }
+        }
+        container(col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(panel_style(c, c.surface_raised, 14.0))
+            .into()
+    }
+
+    fn view_stats_genres_tab(&self, c: UiColors) -> Element<'_, Message> {
+        let genres = &self.stats.rich_genres;
+        if genres.is_empty() {
+            return container(
+                text("No genre data recorded yet for this window.")
+                    .size(13)
+                    .color(c.text_secondary),
+            )
+            .padding(20)
+            .width(Length::Fill)
+            .style(panel_style(c, c.surface_raised, 14.0))
+            .into();
+        }
+        let top = &genres[0];
+        let hero_art = self
+            .stats
+            .rich_tracks
+            .first()
+            .map(|t| t.artwork_url.as_str())
+            .unwrap_or("");
+        let runner_up = genres
+            .get(1)
+            .map(|g| format!("{} · {}%", g.name, g.share_pct))
+            .unwrap_or_else(|| "—".to_string());
+
+        let spotlight = container(
+            row![
+                self.artwork_widget(c, hero_art, 104.0),
+                column![
+                    text(format!("#1 GENRE · {}", self.stats.range_label.to_uppercase()))
+                        .size(10)
+                        .color(c.accent),
+                    uni_text(&top.name).size(26).color(c.text_primary),
+                    uni_text(format!(
+                        "{}% of your plays · {} · {} songs",
+                        top.share_pct,
+                        format_stats_duration(top.duration_ms),
+                        top.song_count
+                    ))
+                    .size(12)
+                    .color(c.text_secondary),
+                    uni_text(format!("Top artists: {}", top.artists.join(", ")))
+                        .size(12)
+                        .color(c.text_tertiary),
+                    button(icon_label(
+                        IconKind::Play,
+                        &format!("Play {}", top.name),
+                        12.0,
+                        12.0,
+                        on_accent(c),
+                    ))
+                    .padding([7, 14])
+                    .on_press(Message::PlayStatsGenre(top.name.clone()))
+                    .style(pill_button_style(c, true)),
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+                column![
+                    text("GENRES").size(9).color(c.text_tertiary),
+                    text(format!("{}", genres.len())).size(18).color(c.text_primary),
+                    text("RUNNER-UP").size(9).color(c.text_tertiary),
+                    uni_text(runner_up).size(12).color(c.text_secondary),
+                ]
+                .spacing(4)
+                .align_x(Alignment::End),
+            ]
+            .spacing(18)
+            .align_y(Alignment::Center),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(panel_style(c, c.surface_raised, 14.0));
+
+        let max_g = top.plays.max(1);
+        let mut all_col = Column::new().spacing(8).push(
+            row![
+                text("All genres").size(16).color(c.text_primary),
+                horizontal_space(),
+                text(format!("{} genres", genres.len()))
+                    .size(12)
+                    .color(c.text_tertiary),
+            ]
+            .align_y(Alignment::Center),
+        );
+        for (idx, g) in genres.iter().enumerate() {
+            let ratio = g.plays as f32 / max_g as f32;
+            all_col = all_col.push(
+                button(
+                    row![
+                        container(text(format!("{}", idx + 1)).size(12).color(c.text_secondary))
+                            .width(Length::Fixed(24.0)),
+                        column![
+                            uni_text(&g.name).size(13).color(c.text_primary),
+                            uni_text(g.artists.join(", "))
+                                .size(11)
+                                .color(c.text_secondary)
+                                .wrapping(Wrapping::None),
+                        ]
+                        .spacing(2)
+                        .width(Length::FillPortion(3))
+                        .clip(true),
+                        text(format!("{} songs", g.song_count))
+                            .size(11)
+                            .color(c.text_tertiary),
+                        text(format_stats_duration(g.duration_ms))
+                            .size(11)
+                            .color(c.text_secondary),
+                        container(self.view_stats_progress_bar(c, ratio, 5.0))
+                            .width(Length::FillPortion(2)),
+                        container(text(format!("{}%", g.share_pct)).size(12).color(c.text_primary))
+                            .width(Length::Fixed(40.0))
+                            .align_x(Alignment::End),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
                 )
+                .width(Length::Fill)
+                .padding([7, 10])
+                .on_press(Message::PlayStatsGenre(g.name.clone()))
+                .style(track_row_button_style(c, false)),
+            );
+        }
+
+        column![
+            spotlight,
+            container(all_col)
                 .padding(16)
+                .width(Length::Fill)
                 .style(panel_style(c, c.surface_raised, 14.0)),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn view_stats_history_tab(&self, c: UiColors) -> Element<'_, Message> {
+        let q = self.stats_search.trim().to_lowercase();
+        let filtered: Vec<&LocalPlayEntry> = self
+            .stats
+            .recent_plays
+            .iter()
+            .filter(|p| {
+                q.is_empty()
+                    || p.title.to_lowercase().contains(&q)
+                    || p.artist.to_lowercase().contains(&q)
+                    || p.album.to_lowercase().contains(&q)
+            })
+            .collect();
+
+        let mut col = Column::new().spacing(12).push(
+            row![
+                text_input("Search history...", &self.stats_search)
+                    .on_input(Message::StatsSearchChanged)
+                    .padding(9)
+                    .width(Length::Fixed(280.0))
+                    .style(input_style(c)),
+                horizontal_space(),
+                text(format!("{} plays · {}", filtered.len(), self.stats.range_label))
+                    .size(12)
+                    .color(c.text_tertiary),
+            ]
+            .align_y(Alignment::Center),
+        );
+
+        if filtered.is_empty() {
+            col = col.push(
+                text("No listening history entries for this filter.")
+                    .size(13)
+                    .color(c.text_secondary),
             );
         } else {
-            let lb_sub = format!(
-                "@{} · {}",
-                if self.prefs.lw_lb_user.is_empty() {
-                    "connected"
+            let mut cur_date = String::new();
+            let mut group_rows: Vec<(String, Vec<&LocalPlayEntry>)> = Vec::new();
+            for p in filtered {
+                if p.date_label != cur_date {
+                    cur_date = p.date_label.clone();
+                    group_rows.push((cur_date.clone(), vec![p]));
+                } else if let Some(last) = group_rows.last_mut() {
+                    last.1.push(p);
+                }
+            }
+
+            let today_str = self
+                .stats
+                .year_grid
+                .last()
+                .map(|(d, _)| d.as_str())
+                .unwrap_or("");
+            let yest_str = self
+                .stats
+                .year_grid
+                .len()
+                .checked_sub(2)
+                .and_then(|i| self.stats.year_grid.get(i))
+                .map(|(d, _)| d.as_str())
+                .unwrap_or("");
+
+            for (day, entries) in group_rows {
+                let day_dur: i64 = entries.iter().map(|e| e.duration_ms).sum();
+                let heading = if day == today_str {
+                    "Today".to_string()
+                } else if day == yest_str {
+                    "Yesterday".to_string()
                 } else {
-                    self.prefs.lw_lb_user.as_str()
-                },
-                normalize_lb_server(&self.prefs.lw_lb_server)
-            );
-            let mut range_row = Row::new().spacing(6).align_y(Alignment::Center);
-            for r in ListenBrainzRange::ALL {
-                range_row = range_row.push(
-                    button(text(r.label()).size(11))
-                        .padding([6, 11])
-                        .on_press(Message::SelectListenBrainzRange(r))
-                        .style(pill_button_style(c, self.lb_range == r)),
+                    day.clone()
+                };
+                let mut gcol = Column::new().spacing(4).push(
+                    row![
+                        text(heading).size(14).color(c.text_primary),
+                        text(format!(
+                            "{} plays · {}",
+                            entries.len(),
+                            format_stats_duration(day_dur)
+                        ))
+                        .size(11)
+                        .color(c.text_tertiary),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+                for p in entries {
+                    gcol = gcol.push(
+                        button(
+                            row![
+                                self.artwork_widget(c, &p.artwork_url, 38.0),
+                                column![
+                                    uni_text(&p.title)
+                                        .size(13)
+                                        .color(c.text_primary)
+                                        .wrapping(Wrapping::None),
+                                    uni_text(if p.album.is_empty() {
+                                        p.artist.clone()
+                                    } else {
+                                        format!("{} · {}", p.artist, p.album)
+                                    })
+                                    .size(11)
+                                    .color(c.text_secondary)
+                                    .wrapping(Wrapping::None),
+                                ]
+                                .spacing(2)
+                                .width(Length::Fill)
+                                .clip(true),
+                                text(format_clock_12(&p.time_label))
+                                    .size(11)
+                                    .color(c.text_tertiary),
+                            ]
+                            .spacing(12)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([6, 8])
+                        .on_press(Message::PlayStatsTrack {
+                            title: p.title.clone(),
+                            artist: p.artist.clone(),
+                            album: p.album.clone(),
+                            artwork_url: p.artwork_url.clone(),
+                            video_id: String::new(),
+                        })
+                        .style(track_row_button_style(c, false)),
+                    );
+                }
+                col = col.push(
+                    container(gcol)
+                        .padding(14)
+                        .width(Length::Fill)
+                        .style(panel_style(c, c.surface_raised, 12.0)),
                 );
             }
-            if self.lb_pending_count > 0 {
-                range_row = range_row.push(
-                    button(text(format!("Sync {} Queued", self.lb_pending_count)).size(11))
-                        .padding([6, 11])
-                        .on_press(Message::FlushListenBrainzQueue)
-                        .style(pill_button_style(c, false)),
-                );
-            }
-            range_row = range_row.push(horizontal_space());
-            range_row = range_row.push(
-                button(
-                    text(if self.lb_stats_loading {
-                        "Refreshing..."
-                    } else {
-                        "Refresh"
-                    })
-                    .size(11),
-                )
-                .padding([6, 12])
-                .on_press(Message::LoadListenBrainzStats)
-                .style(pill_button_style(c, false)),
-            );
+        }
+        col.into()
+    }
 
-            let mut lb_section = Column::new().spacing(12);
-            lb_section = lb_section.push(
+    fn view_stats_listenbrainz(&self, c: UiColors) -> Element<'_, Message> {
+        let stat_card = |label: &'static str, val: String| {
+            container(
                 column![
-                    text("ListenBrainz Profile").size(20).color(c.text_primary),
-                    uni_text(lb_sub).size(12).color(c.text_secondary),
+                    text(val).size(22).color(c.text_primary),
+                    text(label).size(11).color(c.text_secondary),
                 ]
-                .spacing(2),
+                .spacing(4),
+            )
+            .padding(14)
+            .width(Length::FillPortion(1))
+            .style(panel_style(c, c.surface_raised, 12.0))
+        };
+
+        if !self.prefs.is_listenbrainz_connected() {
+            return container(
+                row![
+                    column![
+                        text("ListenBrainz Cloud Sync").size(15).color(c.text_primary),
+                        text("Connect your ListenBrainz token in Settings -> Integrations to mirror scrobbles and fetch cloud stats.")
+                            .size(12)
+                            .color(c.text_secondary),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    button(text("Connect ListenBrainz").size(12))
+                        .padding([8, 14])
+                        .on_press(Message::OpenSettingsSection(SettingsSection::Integrations))
+                        .style(pill_button_style(c, true)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding(16)
+            .style(panel_style(c, c.surface_raised, 14.0))
+            .into();
+        }
+
+        let lb_sub = format!(
+            "@{} · {}",
+            if self.prefs.lw_lb_user.is_empty() {
+                "connected"
+            } else {
+                self.prefs.lw_lb_user.as_str()
+            },
+            normalize_lb_server(&self.prefs.lw_lb_server)
+        );
+        let mut range_row = Row::new().spacing(6).align_y(Alignment::Center);
+        for r in ListenBrainzRange::ALL {
+            range_row = range_row.push(
+                button(text(r.label()).size(11))
+                    .padding([6, 11])
+                    .on_press(Message::SelectListenBrainzRange(r))
+                    .style(pill_button_style(c, self.lb_range == r)),
             );
-            lb_section = lb_section.push(range_row);
+        }
+        if self.lb_pending_count > 0 {
+            range_row = range_row.push(
+                button(text(format!("Sync {} Queued", self.lb_pending_count)).size(11))
+                    .padding([6, 11])
+                    .on_press(Message::FlushListenBrainzQueue)
+                    .style(pill_button_style(c, false)),
+            );
+        }
+        range_row = range_row.push(horizontal_space());
+        range_row = range_row.push(
+            button(
+                text(if self.lb_stats_loading {
+                    "Refreshing..."
+                } else {
+                    "Refresh"
+                })
+                .size(11),
+            )
+            .padding([6, 12])
+            .on_press(Message::LoadListenBrainzStats)
+            .style(pill_button_style(c, false)),
+        );
 
-            if let Some(ref err) = self.lb_stats_error {
-                lb_section = lb_section.push(text(err).size(12).color(c.danger));
-            }
-
-            if let Some(ref lb) = self.lb_stats {
-                let lb_summary = row![
-                    stat_card("ListenBrainz Listens", lb.total_listens.to_string()),
+        let mut lb_section = Column::new().spacing(12).push(
+            column![
+                text("ListenBrainz Cloud Profile").size(18).color(c.text_primary),
+                uni_text(lb_sub).size(12).color(c.text_secondary),
+            ]
+            .spacing(2),
+        );
+        lb_section = lb_section.push(range_row);
+        if let Some(ref err) = self.lb_stats_error {
+            lb_section = lb_section.push(text(err).size(12).color(c.danger));
+        }
+        if let Some(ref lb) = self.lb_stats {
+            lb_section = lb_section.push(
+                row![
+                    stat_card("Cloud Listens", lb.total_listens.to_string()),
                     stat_card("Artists", lb.total_artists.to_string()),
                     stat_card("Releases", lb.total_releases.to_string()),
                     stat_card("Recordings", lb.total_tracks.to_string()),
                 ]
-                .spacing(12);
-                lb_section = lb_section.push(lb_summary);
-
-                let mut lb_artists = Column::new().spacing(6);
-                lb_artists = lb_artists.push(text("Top Artists").size(15).color(c.text_primary));
-                if lb.top_artists.is_empty() {
-                    lb_artists = lb_artists.push(
-                        text("No artist stats for this range yet.")
-                            .size(12)
-                            .color(c.text_tertiary),
-                    );
-                } else {
-                    for (i, a) in lb.top_artists.iter().take(10).enumerate() {
-                        lb_artists = lb_artists.push(row![
-                            uni_text(format!("{}. {}", i + 1, a.name))
-                                .size(13)
-                                .color(c.text_primary),
-                            horizontal_space(),
-                            text(format!("{} plays", a.listen_count))
-                                .size(12)
-                                .color(c.text_secondary),
-                        ]);
-                    }
-                }
-
-                let mut lb_releases = Column::new().spacing(6);
-                lb_releases = lb_releases.push(text("Top Releases").size(15).color(c.text_primary));
-                if lb.top_releases.is_empty() {
-                    lb_releases = lb_releases.push(
-                        text("No release stats for this range yet.")
-                            .size(12)
-                            .color(c.text_tertiary),
-                    );
-                } else {
-                    for (i, r) in lb.top_releases.iter().take(10).enumerate() {
-                        lb_releases = lb_releases.push(
+                .spacing(12),
+            );
+            if !lb.top_tracks.is_empty() {
+                let mut lb_tracks = Column::new().spacing(4).push(
+                    text("ListenBrainz Top Recordings (Click to Play)")
+                        .size(13)
+                        .color(c.text_primary),
+                );
+                for (i, t) in lb.top_tracks.iter().take(6).enumerate() {
+                    lb_tracks = lb_tracks.push(
+                        button(
                             row![
-                                self.artwork_widget(c, &r.artwork_url, 28.0),
-                                uni_text(format!("{}. {} — {}", i + 1, r.title, r.artist))
+                                uni_text(format!("{}. {} — {}", i + 1, t.title, t.artist))
                                     .size(12)
                                     .color(c.text_primary)
                                     .wrapping(Wrapping::None),
                                 horizontal_space(),
-                                text(format!("{}", r.listen_count))
-                                    .size(12)
+                                text(format!("{}", t.listen_count))
+                                    .size(11)
                                     .color(c.text_secondary),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
-                        );
-                    }
-                }
-
-                lb_section = lb_section.push(
-                    row![
-                        container(lb_artists)
-                            .padding(16)
-                            .width(Length::FillPortion(1))
-                            .style(panel_style(c, c.surface_raised, 14.0)),
-                        container(lb_releases)
-                            .padding(16)
-                            .width(Length::FillPortion(1))
-                            .style(panel_style(c, c.surface_raised, 14.0)),
-                    ]
-                    .spacing(12),
-                );
-
-                let mut lb_tracks = Column::new().spacing(6);
-                lb_tracks = lb_tracks.push(
-                    text("Top Recordings (Click to Play)").size(15).color(c.text_primary),
-                );
-                if lb.top_tracks.is_empty() {
-                    lb_tracks = lb_tracks.push(
-                        text("No recording stats for this range yet.")
-                            .size(12)
-                            .color(c.text_tertiary),
+                        )
+                        .width(Length::Fill)
+                        .padding([4, 6])
+                        .on_press(Message::PlayTrackDirect(t.to_playable_track()))
+                        .style(ghost_button_style(c, false)),
                     );
-                } else {
-                    for (i, t) in lb.top_tracks.iter().take(10).enumerate() {
-                        lb_tracks = lb_tracks.push(
-                            button(
-                                row![
-                                    self.artwork_widget(c, &t.artwork_url, 28.0),
-                                    uni_text(format!("{}. {} — {}", i + 1, t.title, t.artist))
-                                        .size(12)
-                                        .color(c.text_primary)
-                                        .wrapping(Wrapping::None),
-                                    horizontal_space(),
-                                    text(format!("{}", t.listen_count))
-                                        .size(12)
-                                        .color(c.text_secondary),
-                                ]
-                                .spacing(8)
-                                .align_y(Alignment::Center),
-                            )
-                            .width(Length::Fill)
-                            .padding([4, 6])
-                            .on_press(Message::PlayTrackDirect(t.to_playable_track()))
-                            .style(ghost_button_style(c, false)),
-                        );
-                    }
                 }
-
-                let mut lb_recent = Column::new().spacing(6);
-                lb_recent = lb_recent.push(
-                    text("Recent Listens (Click to Play)").size(15).color(c.text_primary),
-                );
-                if lb.recent.is_empty() {
-                    lb_recent = lb_recent.push(
-                        text("No recent listens recorded yet.")
-                            .size(12)
-                            .color(c.text_tertiary),
-                    );
-                } else {
-                    for item in lb.recent.iter().take(10) {
-                        lb_recent = lb_recent.push(
-                            button(
-                                row![
-                                    self.artwork_widget(c, &item.artwork_url, 28.0),
-                                    column![
-                                        uni_text(&item.title)
-                                            .size(12)
-                                            .color(c.text_primary)
-                                            .wrapping(Wrapping::None),
-                                        uni_text(if item.album.is_empty() {
-                                            item.artist.clone()
-                                        } else {
-                                            format!("{} · {}", item.artist, item.album)
-                                        })
-                                        .size(11)
-                                        .color(c.text_secondary)
-                                        .wrapping(Wrapping::None),
-                                    ]
-                                    .spacing(1)
-                                    .width(Length::Fill)
-                                    .clip(true),
-                                ]
-                                .spacing(8)
-                                .align_y(Alignment::Center),
-                            )
-                            .width(Length::Fill)
-                            .padding([4, 6])
-                            .on_press(Message::PlayTrackDirect(item.to_playable_track()))
-                            .style(ghost_button_style(c, false)),
-                        );
-                    }
-                }
-
-                lb_section = lb_section.push(
-                    row![
-                        container(lb_tracks)
-                            .padding(16)
-                            .width(Length::FillPortion(1))
-                            .style(panel_style(c, c.surface_raised, 14.0)),
-                        container(lb_recent)
-                            .padding(16)
-                            .width(Length::FillPortion(1))
-                            .style(panel_style(c, c.surface_raised, 14.0)),
-                    ]
-                    .spacing(12),
-                );
-            } else if self.lb_stats_loading {
-                lb_section = lb_section.push(
-                    text("Loading ListenBrainz profile & stats...")
-                        .size(13)
-                        .color(c.text_secondary),
-                );
+                lb_section = lb_section.push(lb_tracks);
             }
-
-            content = content.push(lb_section);
+        } else if self.lb_stats_loading {
+            lb_section = lb_section.push(
+                text("Loading ListenBrainz profile & stats...")
+                    .size(13)
+                    .color(c.text_secondary),
+            );
         }
-
-        scrollable(content).style(scrollable_style(c)).into()
+        container(lb_section)
+            .padding(16)
+            .width(Length::Fill)
+            .style(panel_style(c, c.surface_raised, 14.0))
+            .into()
     }
 
     fn view_podcasts(&self, c: UiColors) -> Element<'_, Message> {
@@ -2831,18 +5192,44 @@ impl LastWaveApp {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        let art_card = container(self.artwork_widget(c, &track.artwork_url, 320.0))
-            .padding(6)
-            .style(art_frame_style(c, 16.0));
+        let art_card = with_shortcut_tip(
+            c,
+            button(
+                container(self.artwork_widget(c, &track.artwork_url, 320.0))
+                    .padding(6)
+                    .style(art_frame_style(c, 16.0)),
+            )
+            .padding(0)
+            .on_press(Message::GoToAlbumOfTrack(track.clone()))
+            .style(ghost_button_style(c, false)),
+            "Open Album Page",
+            tooltip::Position::Top,
+        );
 
         let mut meta_left = column![
             uni_text(&track.title).size(24).color(c.text_primary),
-            uni_text(&track.artist).size(15).color(c.text_secondary),
+            with_shortcut_tip(
+                c,
+                button(uni_text(&track.artist).size(15).color(c.text_secondary))
+                    .padding([2, 0])
+                    .on_press(Message::GoToArtistOfTrack(track.clone()))
+                    .style(ghost_button_style(c, false)),
+                "Open Artist Page",
+                tooltip::Position::Top,
+            ),
         ]
         .spacing(4)
         .width(Length::Fill);
         if !track.album.is_empty() {
-            meta_left = meta_left.push(uni_text(&track.album).size(12).color(c.text_tertiary));
+            meta_left = meta_left.push(with_shortcut_tip(
+                c,
+                button(uni_text(&track.album).size(12).color(c.text_tertiary))
+                    .padding([1, 0])
+                    .on_press(Message::GoToAlbumOfTrack(track.clone()))
+                    .style(ghost_button_style(c, false)),
+                "Open Album Page",
+                tooltip::Position::Bottom,
+            ));
         }
 
         let left = column![
@@ -3667,69 +6054,207 @@ impl LastWaveApp {
 
     fn view_queue_panel(&self, c: UiColors) -> Element<'_, Message> {
         let panel_w = self.prefs.lw_right_panel_width.clamp(280.0, 620.0);
-        let mut col = Column::new().spacing(8);
+        let mut col = Column::new().spacing(10);
         col = col.push(
             row![
-                text(format!("Queue ({})", self.snap.queue.len()))
-                    .size(16)
-                    .color(c.text_primary),
+                text("Queue").size(18).color(c.text_primary),
                 horizontal_space(),
-                button(text("Clear").size(11))
-                    .padding([4, 10])
-                    .on_press(Message::ClearQueue)
-                    .style(chip_button_style(c, false)),
                 close_icon_btn(c, Message::ToggleQueue),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         );
 
-        let q_len = self.snap.queue.len();
-        let win_start = if q_len > 100 {
-            self.snap.queue_index.saturating_sub(25)
-        } else {
-            0
-        };
-        let win_end = (win_start + 100).min(q_len);
-        if win_start > 0 {
+        if self.snap.queue.is_empty() {
             col = col.push(
-                text(format!("... {win_start} earlier tracks ..."))
-                    .size(11)
-                    .color(c.text_tertiary),
+                container(
+                    column![
+                        ui_icon(IconKind::QueueList, 28.0, c.text_tertiary),
+                        text("Your queue is empty").size(14).color(c.text_primary),
+                        text("Play a track or pick Play Next / Add to Queue.")
+                            .size(12)
+                            .color(c.text_secondary),
+                        button(text("Browse Home").size(12))
+                            .padding([7, 14])
+                            .on_press(Message::Navigate(NavDestination::Home))
+                            .style(pill_button_style(c, true)),
+                    ]
+                    .spacing(10)
+                    .align_x(Alignment::Center),
+                )
+                .padding([36, 12])
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
             );
+            return container(col)
+                .width(Length::Fixed(panel_w))
+                .height(Length::Fill)
+                .padding(14)
+                .style(panel_style(c, c.surface, 14.0))
+                .into();
         }
-        for (idx, t) in self.snap.queue[win_start..win_end]
-            .iter()
-            .enumerate()
-            .map(|(offset, t)| (win_start + offset, t))
-        {
-            let active = idx == self.snap.queue_index;
+
+        if let Some(cur) = &self.snap.current {
+            col = col.push(text("NOW PLAYING").size(10).color(c.text_tertiary));
             col = col.push(
-                row![
-                    button(
+                container(
+                    row![
+                        self.artwork_widget(c, &cur.artwork_url, 40.0),
                         column![
-                            uni_text(&t.title)
+                            uni_text(&cur.title)
                                 .size(13)
-                                .color(if active { c.accent } else { c.text_primary }),
-                            uni_text(&t.artist).size(11).color(c.text_secondary),
+                                .color(c.accent)
+                                .wrapping(Wrapping::None),
+                            uni_text(&cur.artist)
+                                .size(11)
+                                .color(c.text_secondary)
+                                .wrapping(Wrapping::None),
                         ]
-                        .spacing(2),
-                    )
+                        .spacing(2)
+                        .width(Length::Fill)
+                        .clip(true),
+                        ui_icon(IconKind::MusicNote, 13.0, c.accent),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 8])
+                .width(Length::Fill)
+                .style(panel_style(c, c.surface_raised, 10.0)),
+            );
+            col = col.push(
+                container(Space::with_height(1))
                     .width(Length::Fill)
-                    .padding([6, 8])
-                    .on_press(Message::JumpQueue(idx))
-                    .style(track_row_button_style(c, active)),
-                    button(ui_icon(IconKind::Close, 12.0, c.text_tertiary))
-                        .padding([6, 7])
-                        .on_press(Message::RemoveQueue(idx))
-                        .style(ghost_button_style(c, false)),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
+                    .style(move |_| {
+                        box_style(Color { a: 0.25, ..c.outline_soft }, Color::TRANSPARENT, 0.0)
+                    }),
             );
         }
 
-        container(scrollable(col).style(scrollable_style(c)))
+        let upcoming = self.audio.upcoming_indices();
+        let locked = self.queue_locked;
+        col = col.push(
+            row![
+                text(format!("UP NEXT · {}", upcoming.len()))
+                    .size(10)
+                    .color(c.text_tertiary),
+                horizontal_space(),
+                button(text(if locked { "Unlock" } else { "Lock" }).size(11))
+                    .padding([4, 9])
+                    .on_press(Message::ToggleQueueLock)
+                    .style(chip_button_style(c, locked)),
+                button(text("Clear").size(11).color(if locked || upcoming.is_empty() {
+                    c.text_tertiary
+                } else {
+                    c.text_secondary
+                }))
+                .padding([4, 9])
+                .on_press_maybe((!locked && !upcoming.is_empty()).then_some(Message::ClearQueue))
+                .style(ghost_button_style(c, false)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+
+        let mut list_col = Column::new().spacing(4);
+        if upcoming.is_empty() {
+            list_col = list_col.push(
+                container(
+                    text("Queue ends here.")
+                        .size(12)
+                        .color(c.text_tertiary),
+                )
+                .padding([20, 8])
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
+        } else {
+            let up_len = upcoming.len();
+            for (up_pos, &idx) in upcoming.iter().take(100).enumerate() {
+                let Some(t) = self.snap.queue.get(idx) else {
+                    continue;
+                };
+                let mut row_el = Row::new().spacing(4).align_y(Alignment::Center);
+                if !locked {
+                    let up_btn = button(text("▲").size(9).color(if up_pos > 0 {
+                        c.text_secondary
+                    } else {
+                        c.text_tertiary
+                    }))
+                    .padding([2, 4])
+                    .on_press_maybe(
+                        (up_pos > 0).then_some(Message::MoveQueueUpcoming(up_pos, up_pos - 1)),
+                    )
+                    .style(ghost_button_style(c, false));
+                    let dn_btn = button(text("▼").size(9).color(if up_pos + 1 < up_len {
+                        c.text_secondary
+                    } else {
+                        c.text_tertiary
+                    }))
+                    .padding([2, 4])
+                    .on_press_maybe(
+                        (up_pos + 1 < up_len)
+                            .then_some(Message::MoveQueueUpcoming(up_pos, up_pos + 1)),
+                    )
+                    .style(ghost_button_style(c, false));
+                    row_el = row_el.push(column![up_btn, dn_btn].spacing(0));
+                }
+
+                let play_row = button(
+                    row![
+                        self.artwork_widget(c, &t.artwork_url, 36.0),
+                        column![
+                            uni_text(&t.title)
+                                .size(12)
+                                .color(c.text_primary)
+                                .wrapping(Wrapping::None),
+                            uni_text(&t.artist)
+                                .size(11)
+                                .color(c.text_secondary)
+                                .wrapping(Wrapping::None),
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill)
+                        .clip(true),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([5, 6])
+                .on_press(Message::JumpQueue(idx))
+                .style(track_row_button_style(c, false));
+
+                row_el = row_el.push(play_row);
+                if !locked {
+                    row_el = row_el.push(
+                        button(ui_icon(IconKind::Close, 11.0, c.text_tertiary))
+                            .padding([6, 6])
+                            .on_press(Message::RemoveQueue(idx))
+                            .style(ghost_button_style(c, false)),
+                    );
+                }
+                list_col = list_col.push(
+                    mouse_area(row_el)
+                        .on_right_press(Message::OpenTrackMenu(Arc::clone(&self.snap_queue), idx)),
+                );
+            }
+            if up_len > 100 {
+                list_col = list_col.push(
+                    text(format!("... +{} more queued tracks", up_len - 100))
+                        .size(11)
+                        .color(c.text_tertiary),
+                );
+            }
+        }
+
+        col = col.push(
+            scrollable(list_col)
+                .height(Length::Fill)
+                .style(scrollable_style(c)),
+        );
+
+        container(col)
             .width(Length::Fixed(panel_w))
             .height(Length::Fill)
             .padding(14)
@@ -3900,27 +6425,64 @@ impl LastWaveApp {
             } else {
                 Message::Navigate(NavDestination::NowPlaying)
             };
+            let mut subtitle_links = Row::new().spacing(4).align_y(Alignment::Center);
+            subtitle_links = subtitle_links.push(with_shortcut_tip(
+                c,
+                button(
+                    uni_text(&track.artist)
+                        .size(11)
+                        .color(c.text_secondary)
+                        .wrapping(Wrapping::None),
+                )
+                .padding([1, 2])
+                .on_press(Message::GoToArtistOfTrack(track.clone()))
+                .style(ghost_button_style(c, false)),
+                "Open Artist Page",
+                tooltip::Position::Top,
+            ));
+            if !track.album.is_empty() {
+                subtitle_links = subtitle_links.push(text("·").size(11).color(c.text_tertiary));
+                subtitle_links = subtitle_links.push(with_shortcut_tip(
+                    c,
+                    button(
+                        uni_text(&track.album)
+                            .size(11)
+                            .color(c.text_tertiary)
+                            .wrapping(Wrapping::None),
+                    )
+                    .padding([1, 2])
+                    .on_press(Message::GoToAlbumOfTrack(track.clone()))
+                    .style(ghost_button_style(c, false)),
+                    "Open Album Page",
+                    tooltip::Position::Top,
+                ));
+            }
+
             row![
                 with_shortcut_tip(
                     c,
-                    button(
-                        row![
-                            self.artwork_widget(c, &track.artwork_url, 50.0),
-                            column![
-                                uni_text(&track.title).size(13).color(c.text_primary),
-                                uni_text(&track.artist).size(11).color(c.text_secondary),
-                            ]
-                            .spacing(2),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([4, 8])
-                    .on_press(toggle_np_msg)
-                    .style(nav_button_style(c, self.nav == NavDestination::NowPlaying)),
+                    button(self.artwork_widget(c, &track.artwork_url, 50.0))
+                        .padding(0)
+                        .on_press(toggle_np_msg.clone())
+                        .style(ghost_button_style(c, false)),
                     "Toggle Now Playing (F11)",
                     tooltip::Position::Top,
                 ),
+                column![
+                    button(
+                        uni_text(&track.title)
+                            .size(13)
+                            .color(c.text_primary)
+                            .wrapping(Wrapping::None),
+                    )
+                    .padding([1, 2])
+                    .on_press(toggle_np_msg)
+                    .style(ghost_button_style(c, false)),
+                    subtitle_links,
+                ]
+                .spacing(1)
+                .max_width(210.0)
+                .clip(true),
                 with_shortcut_tip(
                     c,
                     button(ui_icon(
@@ -4344,6 +6906,11 @@ impl LastWaveApp {
             "Add to Queue".into(),
             Message::QueueTrack(track.clone()),
         ));
+        items = items.push(menu_item(
+            Some((IconKind::Sparkles, 13.0, c.text_secondary)),
+            "Start Station (30 songs)".into(),
+            Message::StartSongStation(track.clone()),
+        ));
         let is_liked_item = self.is_liked(track);
         items = items.push(menu_item(
             Some((
@@ -4433,7 +7000,7 @@ impl LastWaveApp {
             .style(modal_style(c, 12.0));
 
         let max_x = (self.window_size.width - 248.0).max(200.0);
-        let max_y = (self.window_size.height - 380.0).max(100.0);
+        let max_y = (self.window_size.height - 420.0).max(100.0);
         let x = menu.position.x.clamp(12.0, max_x);
         let y = menu.position.y.clamp(12.0, max_y);
 
@@ -4451,5 +7018,61 @@ impl LastWaveApp {
             .on_press(Message::CloseTrackMenu)
             .on_right_press(Message::CloseTrackMenu)
             .into()
+    }
+}
+
+fn format_stats_duration(ms: i64) -> String {
+    let mins = (ms.max(0) / 60_000) as u64;
+    if mins < 60 {
+        format!("{mins}m")
+    } else {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    }
+}
+
+fn format_hour_12(hr: u8) -> String {
+    let h = hr % 24;
+    let suffix = if h >= 12 { "PM" } else { "AM" };
+    let h12 = match h % 12 {
+        0 => 12,
+        x => x,
+    };
+    format!("{h12}:00 {suffix}")
+}
+
+fn format_clock_12(time_24: &str) -> String {
+    let mut parts = time_24.split(':');
+    let Ok(h) = parts.next().unwrap_or("0").parse::<u8>() else {
+        return time_24.to_string();
+    };
+    let m = parts.next().unwrap_or("00");
+    let suffix = if h >= 12 { "PM" } else { "AM" };
+    let h12 = match h % 12 {
+        0 => 12,
+        x => x,
+    };
+    format!("{h12}:{m} {suffix}")
+}
+
+fn format_relative_ms(played_at_ms: i64) -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let diff_sec = ((now_ms - played_at_ms).max(0)) / 1000;
+    if diff_sec < 60 {
+        "just now".to_string()
+    } else if diff_sec < 3600 {
+        format!("{}m ago", diff_sec / 60)
+    } else if diff_sec < 86_400 {
+        format!("{}h ago", diff_sec / 3600)
+    } else {
+        format!("{}d ago", diff_sec / 86_400)
     }
 }

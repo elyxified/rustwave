@@ -235,6 +235,44 @@ impl ShuffleTracker {
         }
     }
 
+    fn move_index(&mut self, from_idx: usize, to_idx: usize, len: usize, current_idx: usize) {
+        if self.order.len() != len {
+            self.rebuild(len, current_idx);
+            return;
+        }
+        for item in &mut self.order {
+            if *item == from_idx {
+                *item = to_idx;
+            } else if from_idx < to_idx {
+                if *item > from_idx && *item <= to_idx {
+                    *item -= 1;
+                }
+            } else if *item >= to_idx && *item < from_idx {
+                *item += 1;
+            }
+        }
+    }
+
+    fn move_upcoming_pos(&mut self, from_up_pos: usize, to_up_pos: usize) -> bool {
+        let base = self.pos + 1;
+        let up_len = self.order.len().saturating_sub(base);
+        if from_up_pos >= up_len || to_up_pos >= up_len || from_up_pos == to_up_pos {
+            return false;
+        }
+        let val = self.order.remove(base + from_up_pos);
+        self.order.insert(base + to_up_pos, val);
+        true
+    }
+
+    fn upcoming_indices(&self) -> Vec<usize> {
+        let base = self.pos + 1;
+        if base >= self.order.len() {
+            Vec::new()
+        } else {
+            self.order[base..].to_vec()
+        }
+    }
+
     fn next_index(&mut self, len: usize, current_idx: usize, repeat: RepeatMode) -> Option<usize> {
         if len <= 1 {
             return (len == 1 && repeat != RepeatMode::Off).then_some(0);
@@ -646,6 +684,141 @@ impl AudioEngine {
         (false, None)
     }
 
+    /// Appends a track to the end of the queue, or starts it immediately when the queue is empty.
+    pub fn add_to_queue(&self, track: PlayableTrack) -> (bool, Option<PlayableTrack>) {
+        let mut snap = self.snapshot.lock();
+        if snap.queue.is_empty() {
+            snap.queue.push(track.clone());
+            snap.queue_index = 0;
+            snap.current = Some(track.clone());
+            if snap.shuffle_enabled {
+                self.shuffle.lock().rebuild(1, 0);
+            }
+            self.meta_version.fetch_add(1, Ordering::Release);
+            return (true, Some(track));
+        }
+        let old_len = snap.queue.len();
+        snap.queue.push(track);
+        let new_len = snap.queue.len();
+        if snap.shuffle_enabled {
+            self.shuffle.lock().extend_tail(old_len, new_len, snap.queue_index);
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+        (false, None)
+    }
+
+    /// Returns the exact ordered upcoming queue indices respecting active shuffle state.
+    pub fn upcoming_indices(&self) -> Vec<usize> {
+        let mut snap = self.snapshot.lock();
+        let len = snap.queue.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        if snap.shuffle_enabled {
+            let mut shuf = self.shuffle.lock();
+            if shuf.order.len() != len {
+                shuf.rebuild(len, snap.queue_index);
+            }
+            return shuf.upcoming_indices();
+        }
+        let start = snap.queue_index.saturating_add(1).min(len);
+        let _ = &mut snap;
+        (start..len).collect()
+    }
+
+    /// Reorders an upcoming track (in `upcoming_indices()` coordinates) in sequential or shuffled mode.
+    pub fn move_upcoming_pos(&self, from_up_pos: usize, to_up_pos: usize) -> bool {
+        let mut snap = self.snapshot.lock();
+        let len = snap.queue.len();
+        if len <= 1 || from_up_pos == to_up_pos {
+            return false;
+        }
+        if snap.shuffle_enabled {
+            let mut shuf = self.shuffle.lock();
+            if shuf.order.len() != len {
+                shuf.rebuild(len, snap.queue_index);
+            }
+            let moved = shuf.move_upcoming_pos(from_up_pos, to_up_pos);
+            if moved {
+                self.meta_version.fetch_add(1, Ordering::Release);
+            }
+            return moved;
+        }
+        let base = snap.queue_index.saturating_add(1);
+        let from_idx = base + from_up_pos;
+        let to_idx = base + to_up_pos;
+        if from_idx >= len || to_idx >= len {
+            return false;
+        }
+        let item = snap.queue.remove(from_idx);
+        snap.queue.insert(to_idx, item);
+        self.meta_version.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    /// Moves any queue item directly while keeping `queue_index` pinned to the playing track.
+    pub fn move_queue_item(&self, from_idx: usize, to_idx: usize) -> bool {
+        let mut snap = self.snapshot.lock();
+        let len = snap.queue.len();
+        if from_idx >= len || to_idx >= len || from_idx == to_idx {
+            return false;
+        }
+        let cur_idx = snap.queue_index;
+        let item = snap.queue.remove(from_idx);
+        snap.queue.insert(to_idx, item);
+        snap.queue_index = if cur_idx == from_idx {
+            to_idx
+        } else if from_idx < cur_idx && to_idx >= cur_idx {
+            cur_idx - 1
+        } else if from_idx > cur_idx && to_idx <= cur_idx {
+            cur_idx + 1
+        } else {
+            cur_idx
+        };
+        if snap.shuffle_enabled {
+            self.shuffle
+                .lock()
+                .move_index(from_idx, to_idx, len, snap.queue_index);
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    /// Clears all tracks after `currentIndex` while keeping the active song playing.
+    pub fn clear_upcoming(&self) -> usize {
+        let mut snap = self.snapshot.lock();
+        if snap.queue.is_empty() {
+            return 0;
+        }
+        let keep = (snap.queue_index + 1).min(snap.queue.len());
+        let removed = snap.queue.len().saturating_sub(keep);
+        if removed == 0 {
+            return 0;
+        }
+        snap.queue.truncate(keep);
+        if snap.shuffle_enabled {
+            self.shuffle.lock().rebuild(snap.queue.len(), snap.queue_index);
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+        removed
+    }
+
+    /// Replaces everything after `currentIndex` with new station/up-next tracks while keeping current playing.
+    pub fn replace_upcoming(&self, tracks: Vec<PlayableTrack>) {
+        let mut snap = self.snapshot.lock();
+        let keep = if snap.queue.is_empty() {
+            0
+        } else {
+            (snap.queue_index + 1).min(snap.queue.len())
+        };
+        snap.queue.truncate(keep);
+        snap.queue.extend(tracks);
+        if snap.shuffle_enabled {
+            self.shuffle.lock().rebuild(snap.queue.len(), snap.queue_index);
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+    }
+
     pub fn append_tracks(&self, tracks: impl IntoIterator<Item = PlayableTrack>, keep_behind: Option<usize>) {
         let mut snap = self.snapshot.lock();
         let old_len = snap.queue.len();
@@ -671,11 +844,14 @@ impl AudioEngine {
         self.meta_version.fetch_add(1, Ordering::Release);
     }
 
-    pub fn remove_queue_at(&self, idx: usize) {
+    /// Removes a track at `idx`. Returns `(removed_current, replacement_track)` so the
+    /// caller can advance or stop playback if the currently playing track was removed.
+    pub fn remove_queue_at(&self, idx: usize) -> (bool, Option<PlayableTrack>) {
         let mut snap = self.snapshot.lock();
         if idx >= snap.queue.len() {
-            return;
+            return (false, None);
         }
+        let removed_current = idx == snap.queue_index;
         snap.queue.remove(idx);
         let new_len = snap.queue.len();
         if new_len == 0 {
@@ -692,7 +868,13 @@ impl AudioEngine {
         if snap.shuffle_enabled {
             self.shuffle.lock().remove_at(idx, new_len, snap.queue_index);
         }
+        let replacement = if removed_current {
+            snap.current.clone()
+        } else {
+            None
+        };
         self.meta_version.fetch_add(1, Ordering::Release);
+        (removed_current, replacement)
     }
 
     pub fn set_loading(&self, track: PlayableTrack, loading: bool, error: Option<String>) {
@@ -982,6 +1164,48 @@ impl AudioEngine {
         self.vu_bits_atomic.store(0, Ordering::Relaxed);
         self.snapshot.lock().is_playing = false;
         self.meta_version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn stop_and_clear(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(cancel) = self.active_cancel.lock().take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(http_cancel) = self.active_http_cancel.lock().take() {
+            let _ = http_cancel.send(true);
+        }
+        let dropped = {
+            let mut sh = self.shared.lock();
+            sh.is_playing = false;
+            sh.vu_level = 0.0;
+            sh.cursor_frame = 0;
+            sh.cursor_frac = 0.0;
+            sh.audio.take()
+        };
+        if let Some(pcm) = dropped {
+            pcm.wake_decoder();
+            drop(pcm);
+        }
+        self._stream_holder.lock().take();
+        self.playing_flag.store(false, Ordering::Relaxed);
+        self.track_finished_flag.store(false, Ordering::Relaxed);
+        self.position_ms_atomic.store(0, Ordering::Relaxed);
+        self.duration_ms_atomic.store(0, Ordering::Relaxed);
+        self.vu_bits_atomic.store(0, Ordering::Relaxed);
+        {
+            let mut snap = self.snapshot.lock();
+            snap.queue.clear();
+            snap.queue_index = 0;
+            snap.current = None;
+            snap.is_playing = false;
+            snap.is_loading = false;
+            snap.position_ms = 0;
+            snap.duration_ms = 0;
+            snap.last_error = None;
+        }
+        self.shuffle.lock().rebuild(0, 0);
+        self.meta_version.fetch_add(1, Ordering::Release);
+        trim_heap_after_drop();
     }
 
     pub fn toggle_play_pause(&self) {
@@ -1448,5 +1672,17 @@ mod tests {
         let last_track = tracker.order[tracker.pos];
         let wrapped = tracker.next_index(len, last_track, RepeatMode::All).unwrap();
         assert_ne!(wrapped, last_track);
+    }
+
+    #[test]
+    fn queue_upcoming_reorder_and_clear_preserve_current() {
+        let mut tracker = ShuffleTracker::new();
+        tracker.rebuild(5, 2);
+        let before = tracker.upcoming_indices();
+        assert_eq!(before.len(), 4);
+        assert!(tracker.move_upcoming_pos(0, 2));
+        let after = tracker.upcoming_indices();
+        assert_eq!(after[2], before[0]);
+        assert_eq!(after[0], before[1]);
     }
 }

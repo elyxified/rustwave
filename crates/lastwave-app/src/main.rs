@@ -18,7 +18,9 @@ use lastwave_core::{
     WavePalette, default_noctalia_fallback, detect_noctalia_source, load_noctalia_palette,
     primary_artist_name, shared_http_client,
 };
-use lastwave_core::database::{LocalStatsSummary, SavedPlaylist};
+use lastwave_core::database::{
+    LocalPlayEntry, LocalStatsSummary, SavedPlaylist, StatsTimeRange,
+};
 use lastwave_innertube::{
     InnerTubeClient, InnerTubeError, SearchResults, YouTubeAlbumResult, YouTubeEntityKind,
     YouTubeMusicEntity, YouTubePlaylistResult, YtArtistPage, YtHomeShelf,
@@ -459,6 +461,66 @@ pub(crate) enum SearchFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArtistDiscographyTab {
+    PopularReleases,
+    Albums,
+    SinglesAndEps,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatsTab {
+    Overview,
+    Tracks,
+    Artists,
+    Albums,
+    Genres,
+    History,
+}
+
+impl StatsTab {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Overview,
+        Self::Tracks,
+        Self::Artists,
+        Self::Albums,
+        Self::Genres,
+        Self::History,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Tracks => "Top Tracks",
+            Self::Artists => "Top Artists",
+            Self::Albums => "Top Albums",
+            Self::Genres => "Genres",
+            Self::History => "History",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatsSort {
+    Plays,
+    Time,
+    Recent,
+    AZ,
+}
+
+impl StatsSort {
+    pub(crate) const ALL: [Self; 4] = [Self::Plays, Self::Time, Self::Recent, Self::AZ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Plays => "Plays",
+            Self::Time => "Time",
+            Self::Recent => "Recent",
+            Self::AZ => "A–Z",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowTrackAction {
     Like,
     Download,
@@ -576,6 +638,16 @@ pub(crate) enum Message {
     OpenEntity(YouTubeMusicEntity),
     AlbumLoaded(Result<YouTubeAlbumResult, String>),
     ArtistLoaded(Result<YtArtistPage, String>),
+    ArtistDirectFallback(String),
+    AlbumDirectFallback(String),
+    ArtistBannerLoaded(String, Option<iced_image::Handle>),
+    SetArtistDiscographyTab(ArtistDiscographyTab),
+    ToggleArtistDiscographyExpanded,
+    CycleArtistPopularLimit,
+    PlayArtistAll(bool),
+    StartArtistRadio,
+    PlayArtistLiked,
+    ToggleFollowArtist,
     PlaylistLoaded(Result<YouTubePlaylistResult, String>),
     BackFromDetail,
 
@@ -583,6 +655,8 @@ pub(crate) enum Message {
     QueueRowAction(RowTrackAction, TrackQueue, usize),
     PlayNext(PlayableTrack),
     QueueTrack(PlayableTrack),
+    StartSongStation(PlayableTrack),
+    StationLoaded(String, Result<Vec<PlayableTrack>, String>),
     ToggleLike(PlayableTrack),
     OpenTrackMenu(TrackQueue, usize),
     CloseTrackMenu,
@@ -608,6 +682,8 @@ pub(crate) enum Message {
     ToggleNowPlaying,
     JumpQueue(usize),
     RemoveQueue(usize),
+    MoveQueueUpcoming(usize, usize),
+    ToggleQueueLock,
     ClearQueue,
     RadioLoaded(String, Result<Vec<PlayableTrack>, String>),
 
@@ -734,6 +810,26 @@ pub(crate) enum Message {
     ImportListenBrainzPlaylist(String, String),
     ListenBrainzPlaylistImported(Result<(String, usize), String>),
     PlayTrackDirect(PlayableTrack),
+    SelectStatsRange(StatsTimeRange),
+    RefreshStats,
+    SelectStatsTab(StatsTab),
+    SetStatsSort(StatsSort),
+    StatsSearchChanged(String),
+    ToggleStatsActivityMetric,
+    SelectStatsDay(Option<String>),
+    PlayStatsTrack {
+        title: String,
+        artist: String,
+        album: String,
+        artwork_url: String,
+        video_id: String,
+    },
+    OpenStatsArtist(String),
+    OpenStatsAlbum {
+        album: String,
+        artist: String,
+    },
+    PlayStatsGenre(String),
     LocalTracksLoaded(Vec<PlayableTrack>),
     OutputDevicesLoaded(Vec<DacDevice>),
 }
@@ -752,6 +848,12 @@ pub(crate) struct LastWaveApp {
     pub nav: NavDestination,
     pub detail: DetailView,
     pub detail_queue: TrackQueue,
+    pub artist_video_queue: TrackQueue,
+    pub artist_banner: Option<(String, iced_image::Handle)>,
+    pub artist_discography_tab: ArtistDiscographyTab,
+    pub artist_discography_expanded: bool,
+    pub artist_popular_limit: usize,
+    pub followed_artists: HashMap<String, YouTubeMusicEntity>,
     pub track_scroll_id: scrollable::Id,
     pub track_scroll_y: f32,
     pub track_view_h: f32,
@@ -849,6 +951,15 @@ pub(crate) struct LastWaveApp {
     pub downloaded_tracks: Vec<DownloadedTrack>,
     pub downloaded_queue: TrackQueue,
     pub stats: LocalStatsSummary,
+    pub stats_range: StatsTimeRange,
+    pub stats_tab: StatsTab,
+    pub stats_sort: StatsSort,
+    pub stats_search: String,
+    pub stats_activity_by_time: bool,
+    pub stats_selected_day: Option<String>,
+    pub stats_selected_day_plays: Vec<LocalPlayEntry>,
+    pub queue_locked: bool,
+    pub station_inflight_key: Option<String>,
 
     pub podcast_url_input: String,
     pub podcast_feeds: Vec<PodcastFeed>,
@@ -945,6 +1056,10 @@ impl LastWaveApp {
         let liked_tracks = db.load_liked_tracks();
         let liked_queue = Arc::new(liked_tracks.clone());
         let liked_keys = db.load_liked_keys();
+        let followed_artists: HashMap<String, YouTubeMusicEntity> = db
+            .kv_get("followed_artists_v1")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
         let playlists = db.load_saved_playlists();
         let saved_playlist_queues = build_saved_playlist_queues(&playlists);
         let exclusions = db.load_exclusion_keys();
@@ -956,7 +1071,8 @@ impl LastWaveApp {
         let downloaded_tracks = db.load_downloaded_tracks();
         let downloaded_queue = build_downloaded_queue(&downloaded_tracks);
         let search_history = db.load_search_history(12);
-        let stats = db.get_local_stats_summary(None);
+        let stats_range = StatsTimeRange::Days30;
+        let stats = db.get_local_stats_summary_for_range(stats_range);
         let output_devices = Vec::new();
         let lastfm_client = LastFmClient::new(
             &prefs.lw_lastfm_api_key,
@@ -1063,6 +1179,12 @@ impl LastWaveApp {
             nav: persisted_session.nav,
             detail: DetailView::None,
             detail_queue: empty_track_queue(),
+            artist_video_queue: empty_track_queue(),
+            artist_banner: None,
+            artist_discography_tab: ArtistDiscographyTab::PopularReleases,
+            artist_discography_expanded: false,
+            artist_popular_limit: 5,
+            followed_artists,
             track_scroll_id: scrollable::Id::new("track_list_scroll"),
             track_scroll_y: 0.0,
             track_view_h: (restored_window_size.height - 240.0).max(320.0),
@@ -1153,6 +1275,15 @@ impl LastWaveApp {
             downloaded_tracks,
             downloaded_queue,
             stats,
+            stats_range,
+            stats_tab: StatsTab::Overview,
+            stats_sort: StatsSort::Plays,
+            stats_search: String::new(),
+            stats_activity_by_time: false,
+            stats_selected_day: None,
+            stats_selected_day_plays: Vec::new(),
+            queue_locked: false,
+            station_inflight_key: None,
             podcast_url_input: String::new(),
             podcast_feeds: Vec::new(),
             podcast_queues: Vec::new(),
@@ -1600,7 +1731,14 @@ impl LastWaveApp {
                                 &track.album,
                                 self.snap.duration_ms as i64,
                             );
-                            self.stats = self.db.get_local_stats_summary(None);
+                            if !track.artwork_url.is_empty() || !track.video_id.is_empty() {
+                                self.db.save_match_cache_batch(&[(
+                                    track.title.clone(),
+                                    track.artist.clone(),
+                                    track.clone(),
+                                )]);
+                            }
+                            self.stats = self.db.get_local_stats_summary_for_range(self.stats_range);
                             if self.prefs.lw_scrobbling_enabled && self.prefs.is_authenticated() {
                                 let client = self.lastfm_client.clone();
                                 let sk = self.prefs.lw_sessionkey.clone();
@@ -1918,10 +2056,16 @@ impl LastWaveApp {
                 self.command_palette_open = false;
                 self.context_menu = None;
                 if dest == NavDestination::Stats {
-                    self.stats = self.db.get_local_stats_summary(None);
-                    if self.prefs.is_listenbrainz_connected() && !self.lb_stats_loading {
-                        return Task::batch([scroll_reset, self.load_lb_stats_task()]);
+                    self.stats = self.db.get_local_stats_summary_for_range(self.stats_range);
+                    if let Some(ref day) = self.stats_selected_day {
+                        self.stats_selected_day_plays = self.db.load_plays_for_date(day);
                     }
+                    let mut tasks = vec![scroll_reset];
+                    tasks.extend(self.prefetch_stats_artwork());
+                    if self.prefs.is_listenbrainz_connected() && !self.lb_stats_loading {
+                        tasks.push(self.load_lb_stats_task());
+                    }
+                    return Task::batch(tasks);
                 } else if dest == NavDestination::LikedSongs {
                     self.liked_tracks = self.db.load_liked_tracks();
                     self.liked_queue = Arc::new(self.liked_tracks.clone());
@@ -1977,7 +2121,11 @@ impl LastWaveApp {
                     self.sync_detail_queue();
                     self.context_menu = None;
                     self.persist_session_now();
-                    return self.reset_track_list_scroll();
+                    let mut tasks = vec![self.reset_track_list_scroll()];
+                    if let DetailView::Artist(artist) = self.detail.clone() {
+                        tasks.extend(self.prefetch_artist_assets(&artist));
+                    }
+                    return Task::batch(tasks);
                 }
                 Task::none()
             }
@@ -1989,7 +2137,11 @@ impl LastWaveApp {
                     self.sync_detail_queue();
                     self.context_menu = None;
                     self.persist_session_now();
-                    return self.reset_track_list_scroll();
+                    let mut tasks = vec![self.reset_track_list_scroll()];
+                    if let DetailView::Artist(artist) = self.detail.clone() {
+                        tasks.extend(self.prefetch_artist_assets(&artist));
+                    }
+                    return Task::batch(tasks);
                 }
                 Task::none()
             }
@@ -2153,7 +2305,11 @@ impl LastWaveApp {
             Message::AlbumLoaded(res) => {
                 if let Ok(album) = res {
                     let art = self.maybe_fetch_artwork(&album.artwork_url);
-                    let cur_nav = self.nav;
+                    let cur_nav = if self.nav == NavDestination::NowPlaying {
+                        NavDestination::Home
+                    } else {
+                        self.nav
+                    };
                     self.navigate_to(cur_nav, DetailView::Album(album));
                     let mut tasks = vec![self.reset_track_list_scroll()];
                     if let Some(task) = art {
@@ -2164,15 +2320,232 @@ impl LastWaveApp {
                 Task::none()
             }
             Message::ArtistLoaded(res) => {
-                if let Ok(artist) = res {
-                    let art = self.maybe_fetch_artwork(&artist.artwork_url);
-                    let cur_nav = self.nav;
-                    self.navigate_to(cur_nav, DetailView::Artist(artist));
-                    let mut tasks = vec![self.reset_track_list_scroll()];
-                    if let Some(task) = art {
-                        tasks.push(task);
+                match res {
+                    Ok(artist) => {
+                        self.artist_discography_tab = ArtistDiscographyTab::PopularReleases;
+                        self.artist_discography_expanded = false;
+                        self.artist_popular_limit = 5;
+                        let mut tasks = self.prefetch_artist_assets(&artist);
+                        let cur_nav = if self.nav == NavDestination::NowPlaying {
+                            NavDestination::Home
+                        } else {
+                            self.nav
+                        };
+                        self.navigate_to(cur_nav, DetailView::Artist(artist));
+                        tasks.push(self.reset_track_list_scroll());
+                        return Task::batch(tasks);
                     }
-                    return Task::batch(tasks);
+                    Err(err) => {
+                        self.status_banner = Some(format!("Could not load artist: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::ArtistDirectFallback(query) => {
+                let back_from = self.nav;
+                if back_from == NavDestination::NowPlaying {
+                    self.navigate_to(NavDestination::Search, DetailView::None);
+                } else {
+                    self.nav = NavDestination::Search;
+                    self.detail = DetailView::None;
+                    self.sync_detail_queue();
+                }
+                self.search_filter = SearchFilter::Artists;
+                self.search_query = query;
+                self.run_search()
+            }
+            Message::AlbumDirectFallback(query) => {
+                let back_from = self.nav;
+                if back_from == NavDestination::NowPlaying {
+                    self.navigate_to(NavDestination::Search, DetailView::None);
+                } else {
+                    self.nav = NavDestination::Search;
+                    self.detail = DetailView::None;
+                    self.sync_detail_queue();
+                }
+                self.search_filter = SearchFilter::Albums;
+                self.search_query = query;
+                self.run_search()
+            }
+            Message::ArtistBannerLoaded(url, handle_opt) => {
+                if let DetailView::Artist(a) = &self.detail {
+                    if a.banner_url == url {
+                        if let Some(handle) = handle_opt {
+                            self.artist_banner = Some((url, handle));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SetArtistDiscographyTab(tab) => {
+                self.artist_discography_tab = tab;
+                if let DetailView::Artist(artist) = self.detail.clone() {
+                    let tasks = self.prefetch_artist_discography(&artist, 18);
+                    if !tasks.is_empty() {
+                        return Task::batch(tasks);
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleArtistDiscographyExpanded => {
+                self.artist_discography_expanded = !self.artist_discography_expanded;
+                if self.artist_discography_expanded {
+                    if let DetailView::Artist(artist) = self.detail.clone() {
+                        let tasks = self.prefetch_artist_discography(&artist, 40);
+                        if !tasks.is_empty() {
+                            return Task::batch(tasks);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::CycleArtistPopularLimit => {
+                let total = if let DetailView::Artist(a) = &self.detail {
+                    a.songs.len()
+                } else {
+                    0
+                };
+                self.artist_popular_limit = if self.artist_popular_limit <= 5 && total > 5 {
+                    15.min(total)
+                } else if self.artist_popular_limit <= 15 && total > 15 {
+                    50.min(total)
+                } else {
+                    5
+                };
+                if let DetailView::Artist(artist) = self.detail.clone() {
+                    let mut tasks = Vec::new();
+                    for t in artist.songs.iter().take(self.artist_popular_limit) {
+                        if let Some(task) = self.maybe_fetch_artwork(&t.artwork_url) {
+                            tasks.push(task);
+                        }
+                    }
+                    if !tasks.is_empty() {
+                        return Task::batch(tasks);
+                    }
+                }
+                Task::none()
+            }
+            Message::PlayArtistAll(shuffle) => {
+                let DetailView::Artist(artist) = &self.detail else {
+                    return Task::none();
+                };
+                if artist.songs.is_empty() {
+                    return Task::none();
+                }
+                self.context_menu = None;
+                self.pending_resume_ms = None;
+                self.radio_seeds.clear();
+                self.radio_inflight_seed = None;
+                self.endless_radio_pending_advance = false;
+                let queue = artist.songs.clone();
+                self.audio.set_queue(queue, 0);
+                if shuffle != self.snap.shuffle_enabled {
+                    self.audio.toggle_shuffle();
+                }
+                self.sync_snap_queue();
+                self.refresh_snap();
+                let start_idx = if shuffle && self.snap.queue.len() > 1 {
+                    let seed = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.subsec_nanos() as usize)
+                        .unwrap_or(1);
+                    seed % self.snap.queue.len()
+                } else {
+                    0
+                };
+                if start_idx > 0 {
+                    if let Some(chosen) = self.audio.jump_queue_index(start_idx) {
+                        self.sync_snap_queue();
+                        self.refresh_snap();
+                        return self.start_playing_track(chosen);
+                    }
+                }
+                if let Some(first) = self.snap.queue.first().cloned() {
+                    return self.start_playing_track(first);
+                }
+                Task::none()
+            }
+            Message::StartArtistRadio => {
+                let DetailView::Artist(artist) = &self.detail else {
+                    return Task::none();
+                };
+                if !artist.songs.is_empty() {
+                    let seed_track = artist.songs[0].clone();
+                    let artist_name = artist.name.clone();
+                    self.context_menu = None;
+                    self.pending_resume_ms = None;
+                    self.radio_seeds.clear();
+                    self.radio_inflight_seed = None;
+                    self.endless_radio_pending_advance = false;
+                    self.audio.set_queue(vec![seed_track.clone()], 0);
+                    self.sync_snap_queue();
+                    self.refresh_snap();
+                    self.status_banner = Some(format!("Starting {artist_name} Radio..."));
+                    let play_task = self.start_playing_track(seed_track);
+                    let radio_task = self.maybe_refill_radio();
+                    return Task::batch([play_task, radio_task]);
+                }
+                if !artist.radio_playlist_id.is_empty() {
+                    let yt = self.innertube.clone();
+                    let pid = artist.radio_playlist_id.clone();
+                    return Task::perform(
+                        async move { yt.browse_playlist(&pid).await.map_err(|e| e.to_string()) },
+                        Message::PlaylistLoaded,
+                    );
+                }
+                Task::none()
+            }
+            Message::PlayArtistLiked => {
+                let DetailView::Artist(artist) = &self.detail else {
+                    return Task::none();
+                };
+                let liked = self.artist_liked_tracks(&artist.name);
+                if liked.is_empty() {
+                    return Task::none();
+                }
+                let first = liked[0].clone();
+                self.context_menu = None;
+                self.pending_resume_ms = None;
+                self.radio_seeds.clear();
+                self.radio_inflight_seed = None;
+                self.endless_radio_pending_advance = false;
+                self.audio.set_queue(liked, 0);
+                self.sync_snap_queue();
+                self.refresh_snap();
+                self.start_playing_track(first)
+            }
+            Message::ToggleFollowArtist => {
+                let DetailView::Artist(artist) = &self.detail else {
+                    return Task::none();
+                };
+                let bid = artist.browse_id.clone();
+                if self.followed_artists.contains_key(&bid) {
+                    self.followed_artists.remove(&bid);
+                    self.status_banner = Some(format!("Unfollowed {}", artist.name));
+                } else {
+                    let sub = if !artist.monthly_listeners.is_empty() {
+                        artist.monthly_listeners.clone()
+                    } else if !artist.subscribers.is_empty() {
+                        format!("{} subscribers", artist.subscribers)
+                    } else {
+                        "Artist".to_string()
+                    };
+                    self.followed_artists.insert(
+                        bid.clone(),
+                        YouTubeMusicEntity {
+                            kind: lastwave_innertube::YouTubeEntityKind::Artist,
+                            name: artist.name.clone(),
+                            artist: artist.name.clone(),
+                            subtitle: sub,
+                            browse_id: bid,
+                            playlist_id: String::new(),
+                            artwork_url: artist.artwork_url.clone(),
+                        },
+                    );
+                    self.status_banner = Some(format!("Following {}", artist.name));
+                }
+                if let Ok(json) = serde_json::to_string(&self.followed_artists) {
+                    self.db.kv_set("followed_artists_v1", &json);
                 }
                 Task::none()
             }
@@ -2194,6 +2567,19 @@ impl LastWaveApp {
                     self.context_menu = None;
                 } else if self.command_palette_open {
                     self.command_palette_open = false;
+                } else if let Some((_, prev_detail)) = self.nav_back.last()
+                    && !matches!(prev_detail, DetailView::None)
+                {
+                    let (prev_nav, prev_detail) = self.nav_back.pop().unwrap();
+                    self.nav_forward.push((self.nav, self.detail.clone()));
+                    self.nav = prev_nav;
+                    self.detail = prev_detail;
+                    self.sync_detail_queue();
+                    let mut tasks = vec![self.reset_track_list_scroll()];
+                    if let DetailView::Artist(artist) = self.detail.clone() {
+                        tasks.extend(self.prefetch_artist_assets(&artist));
+                    }
+                    return Task::batch(tasks);
                 } else {
                     self.detail = DetailView::None;
                     self.sync_detail_queue();
@@ -2250,7 +2636,179 @@ impl LastWaveApp {
                 Task::none()
             }
             Message::QueueTrack(track) => {
-                self.queue_track_item(track);
+                self.context_menu = None;
+                let (started_empty, to_play) = self.audio.add_to_queue(track.clone());
+                if started_empty {
+                    self.pending_resume_ms = None;
+                    if let Some(t) = to_play {
+                        self.sync_snap_queue();
+                        self.refresh_snap();
+                        return self.start_playing_track(t);
+                    }
+                    return Task::none();
+                }
+                self.sync_snap_queue();
+                self.refresh_snap();
+                self.persist_session_now();
+                self.status_banner = Some(format!("Added \"{}\" to queue", track.title));
+                Task::none()
+            }
+            Message::StartSongStation(track) => {
+                self.context_menu = None;
+                self.pending_resume_ms = None;
+                self.radio_seeds.clear();
+                self.radio_inflight_seed = None;
+                self.endless_radio_pending_advance = false;
+                let seed_key = track.queue_key();
+                self.station_inflight_key = Some(seed_key.clone());
+                self.audio.set_queue(vec![track.clone()], 0);
+                self.sync_snap_queue();
+                self.refresh_snap();
+                self.status_banner = Some(format!("Building 30-song station from \"{}\"...", track.title));
+
+                let play_task = self.start_playing_track(track.clone());
+                let yt = self.innertube.clone();
+                let sp_web = self.spotify_web.clone();
+                let use_sp = self.prefs.is_spotify_connected();
+                let sp_dc = self.prefs.lw_spotify_sp_dc.clone();
+                let sp_secret = self.prefs.lw_spotify_otp_secret.clone();
+                let sp_did = self.prefs.lw_spotify_device_id.clone();
+                let exclusions = self.exclusions.clone();
+
+                let station_task = Task::perform(
+                    async move {
+                        const TARGET_UPCOMING: usize = 29; // 1 seed + 29 = 30 songs total
+                        let mut station: Vec<PlayableTrack> = Vec::with_capacity(TARGET_UPCOMING);
+                        let mut tried_vids: HashSet<String> = HashSet::new();
+                        let is_valid = |cand: &PlayableTrack, existing: &[PlayableTrack]| {
+                            !exclusions.contains(&cand.queue_key())
+                                && !is_disallowed_music_title(&cand.title, "")
+                                && cand.queue_key() != track.queue_key()
+                                && !is_radio_duplicate(cand, std::slice::from_ref(&track))
+                                && !is_radio_duplicate(cand, existing)
+                        };
+
+                        if use_sp {
+                            let sp = sp_web
+                                .song_radio(
+                                    &sp_dc,
+                                    &sp_secret,
+                                    &sp_did,
+                                    &track.title,
+                                    &track.artist,
+                                    track.duration_ms,
+                                )
+                                .await;
+                            for cand in sp {
+                                if station.len() >= TARGET_UPCOMING {
+                                    break;
+                                }
+                                if is_valid(&cand, &station) {
+                                    station.push(cand);
+                                }
+                            }
+                        }
+
+                        let root_vid = if !track.video_id.is_empty() {
+                            track.video_id.clone()
+                        } else {
+                            yt.find_best_match(&track.title, &track.artist, track.duration_ms)
+                                .await
+                                .map(|m| m.video_id)
+                                .unwrap_or_default()
+                        };
+
+                        let mut hop_queue: Vec<String> = Vec::new();
+                        if !root_vid.is_empty() {
+                            hop_queue.push(root_vid);
+                        }
+
+                        // Up to 3 hops to reach 29 upcoming tracks (= 30 total songs).
+                        for hop in 0..3 {
+                            if station.len() >= TARGET_UPCOMING {
+                                break;
+                            }
+                            let Some(vid) = hop_queue.get(hop).cloned() else {
+                                break;
+                            };
+                            if !tried_vids.insert(vid.clone()) {
+                                continue;
+                            }
+                            if let Ok(related) = yt.next_up_radio(&vid).await {
+                                for cand in related {
+                                    if station.len() >= TARGET_UPCOMING {
+                                        break;
+                                    }
+                                    if is_valid(&cand, &station) {
+                                        if !cand.video_id.is_empty()
+                                            && !tried_vids.contains(&cand.video_id)
+                                            && hop_queue.len() < 4
+                                        {
+                                            hop_queue.push(cand.video_id.clone());
+                                        }
+                                        station.push(cand);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Final fallback search if YouTube radio returned < 29 tracks.
+                        if station.len() < TARGET_UPCOMING {
+                            let query = format!(
+                                "{} top songs",
+                                primary_artist_name(&track.artist)
+                            );
+                            if let Ok(extra) = yt.search_songs(&query).await {
+                                for cand in extra {
+                                    if station.len() >= TARGET_UPCOMING {
+                                        break;
+                                    }
+                                    if is_valid(&cand, &station) {
+                                        station.push(cand);
+                                    }
+                                }
+                            }
+                        }
+
+                        if station.is_empty() {
+                            (
+                                seed_key,
+                                Err("Could not build station tracks from this song".into()),
+                            )
+                        } else {
+                            (seed_key, Ok(station))
+                        }
+                    },
+                    |(k, r)| Message::StationLoaded(k, r),
+                );
+                Task::batch([play_task, station_task])
+            }
+            Message::StationLoaded(seed_key, res) => {
+                if self.station_inflight_key.as_deref() == Some(seed_key.as_str()) {
+                    self.station_inflight_key = None;
+                }
+                match res {
+                    Ok(tracks) => {
+                        let total_station = 1 + tracks.len();
+                        let mut tasks = Vec::new();
+                        for t in tracks.iter().take(12) {
+                            if let Some(task) = self.maybe_fetch_artwork(&t.artwork_url) {
+                                tasks.push(task);
+                            }
+                        }
+                        self.audio.replace_upcoming(tracks);
+                        self.sync_snap_queue();
+                        self.refresh_snap();
+                        self.persist_session_now();
+                        self.status_banner = Some(format!("Station ready · {total_station} tracks"));
+                        if !tasks.is_empty() {
+                            return Task::batch(tasks);
+                        }
+                    }
+                    Err(err) => {
+                        self.status_banner = Some(err);
+                    }
+                }
                 Task::none()
             }
             Message::ToggleLike(track) => {
@@ -2311,25 +2869,70 @@ impl LastWaveApp {
                         Message::AlbumLoaded,
                     );
                 }
-                self.nav = NavDestination::Search;
-                self.detail = DetailView::None;
-                self.sync_detail_queue();
-                self.search_filter = SearchFilter::Albums;
-                self.search_query = if !track.album.is_empty() {
-                    format!("{} {}", track.artist, track.album)
+                let yt = self.innertube.clone();
+                let artist_name = primary_artist_name(&track.artist);
+                let album_name = track.album.trim().to_string();
+                let title = track.title.clone();
+                let fallback_q = if !album_name.is_empty() {
+                    format!("{artist_name} {album_name}")
                 } else {
-                    format!("{} {}", track.artist, track.title)
+                    format!("{artist_name} {title}")
                 };
-                self.run_search()
+                Task::perform(
+                    async move {
+                        let target_album = if !album_name.is_empty() {
+                            album_name
+                        } else if let Some(matched) =
+                            yt.find_best_match(&title, &artist_name, 0).await
+                        {
+                            matched.album
+                        } else {
+                            String::new()
+                        };
+                        if !target_album.is_empty() {
+                            let q = format!("{artist_name} {target_album}");
+                            if let Ok(albums) = yt.search_albums(&q).await {
+                                if let Some(first) = albums
+                                    .into_iter()
+                                    .find(|e| e.browse_id.starts_with("MPRE"))
+                                {
+                                    return yt
+                                        .browse_album(&first.browse_id)
+                                        .await
+                                        .map_err(|_| fallback_q.clone());
+                                }
+                            }
+                        }
+                        Err(fallback_q)
+                    },
+                    |res| match res {
+                        Ok(album) => Message::AlbumLoaded(Ok(album)),
+                        Err(q) => Message::AlbumDirectFallback(q),
+                    },
+                )
             }
             Message::GoToArtistOfTrack(track) => {
                 self.context_menu = None;
-                self.nav = NavDestination::Search;
-                self.detail = DetailView::None;
-                self.sync_detail_queue();
-                self.search_filter = SearchFilter::Artists;
-                self.search_query = primary_artist_name(&track.artist);
-                self.run_search()
+                let artist_name = primary_artist_name(&track.artist);
+                if artist_name.trim().is_empty() {
+                    return Task::none();
+                }
+                let yt = self.innertube.clone();
+                let query = artist_name.clone();
+                Task::perform(
+                    async move {
+                        if let Ok(artists) = yt.search_artists(&query).await {
+                            if let Some(first) = artists.into_iter().find(|e| e.browse_id.starts_with("UC")) {
+                                return yt.browse_artist(&first.browse_id).await.map_err(|_| query.clone());
+                            }
+                        }
+                        Err(query)
+                    },
+                    |res| match res {
+                        Ok(artist) => Message::ArtistLoaded(Ok(artist)),
+                        Err(q) => Message::ArtistDirectFallback(q),
+                    },
+                )
             }
             Message::ExcludeTrack(track) => {
                 self.context_menu = None;
@@ -2588,21 +3191,48 @@ impl LastWaveApp {
                 Task::none()
             }
             Message::RemoveQueue(idx) => {
-                if idx < self.snap.queue.len() {
-                    self.audio.remove_queue_at(idx);
+                if !self.queue_locked && idx < self.snap.queue.len() {
+                    let (removed_current, replacement) = self.audio.remove_queue_at(idx);
+                    self.sync_snap_queue();
+                    self.refresh_snap();
+                    self.persist_session_now();
+                    if removed_current {
+                        self.pending_resume_ms = None;
+                        if let Some(next_track) = replacement {
+                            return self.start_playing_track(next_track);
+                        } else {
+                            self.audio.stop_and_clear();
+                            self.sync_snap_queue();
+                            self.refresh_snap();
+                            self.persist_session_now();
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::MoveQueueUpcoming(from_pos, to_pos) => {
+                if !self.queue_locked && self.audio.move_upcoming_pos(from_pos, to_pos) {
                     self.sync_snap_queue();
                     self.refresh_snap();
                     self.persist_session_now();
                 }
                 Task::none()
             }
+            Message::ToggleQueueLock => {
+                self.queue_locked = !self.queue_locked;
+                Task::none()
+            }
             Message::ClearQueue => {
-                self.pending_resume_ms = None;
-                self.audio.set_queue(Vec::new(), 0);
-                self.sync_snap_queue();
-                self.refresh_snap();
-                self.persist_session_now();
-                trim_glibc_heap();
+                if !self.queue_locked {
+                    let cleared = self.audio.clear_upcoming();
+                    self.sync_snap_queue();
+                    self.refresh_snap();
+                    self.persist_session_now();
+                    trim_glibc_heap();
+                    if cleared > 0 {
+                        self.status_banner = Some(format!("Cleared {cleared} upcoming tracks"));
+                    }
+                }
                 Task::none()
             }
             Message::LyricsLoaded(key, res) => {
@@ -3281,6 +3911,154 @@ impl LastWaveApp {
                 self.refresh_snap();
                 self.start_playing_track(track)
             }
+            Message::SelectStatsRange(range) => {
+                self.stats_range = range;
+                self.stats_selected_day = None;
+                self.stats_selected_day_plays.clear();
+                self.stats = self.db.get_local_stats_summary_for_range(range);
+                let tasks = self.prefetch_stats_artwork();
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
+            Message::RefreshStats => {
+                self.stats = self.db.get_local_stats_summary_for_range(self.stats_range);
+                if let Some(ref day) = self.stats_selected_day {
+                    self.stats_selected_day_plays = self.db.load_plays_for_date(day);
+                }
+                let mut tasks = self.prefetch_stats_artwork();
+                if self.prefs.is_listenbrainz_connected() && !self.lb_stats_loading {
+                    tasks.push(self.load_lb_stats_task());
+                }
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
+            Message::SelectStatsTab(tab) => {
+                self.stats_tab = tab;
+                let tasks = self.prefetch_stats_artwork();
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
+            Message::SetStatsSort(sort) => {
+                self.stats_sort = sort;
+                Task::none()
+            }
+            Message::StatsSearchChanged(q) => {
+                self.stats_search = q;
+                Task::none()
+            }
+            Message::ToggleStatsActivityMetric => {
+                self.stats_activity_by_time = !self.stats_activity_by_time;
+                Task::none()
+            }
+            Message::SelectStatsDay(day_opt) => {
+                let next = if self.stats_selected_day == day_opt {
+                    None
+                } else {
+                    day_opt
+                };
+                self.stats_selected_day_plays = next
+                    .as_deref()
+                    .map(|d| self.db.load_plays_for_date(d))
+                    .unwrap_or_default();
+                self.stats_selected_day = next;
+                Task::none()
+            }
+            Message::PlayStatsTrack {
+                title,
+                artist,
+                album,
+                artwork_url,
+                video_id,
+            } => {
+                let t = PlayableTrack {
+                    title,
+                    artist,
+                    album,
+                    artwork_url,
+                    video_id,
+                    playback_url: String::new(),
+                    playback_mime_type: String::new(),
+                    duration_ms: 0,
+                    album_browse_id: String::new(),
+                };
+                self.context_menu = None;
+                self.pending_resume_ms = None;
+                self.radio_seeds.clear();
+                self.radio_inflight_seed = None;
+                self.endless_radio_pending_advance = false;
+                self.audio.set_queue(vec![t.clone()], 0);
+                self.sync_snap_queue();
+                self.refresh_snap();
+                self.start_playing_track(t)
+            }
+            Message::OpenStatsArtist(artist_name) => {
+                let dummy = PlayableTrack::new("", &artist_name);
+                self.update(Message::GoToArtistOfTrack(dummy))
+            }
+            Message::OpenStatsAlbum { album, artist } => {
+                let mut dummy = PlayableTrack::new("", &artist);
+                dummy.album = album;
+                self.update(Message::GoToAlbumOfTrack(dummy))
+            }
+            Message::PlayStatsGenre(genre_name) => {
+                let g_low = genre_name.to_lowercase();
+                let queue: Vec<PlayableTrack> = self
+                    .stats
+                    .rich_tracks
+                    .iter()
+                    .filter(|t| {
+                        let blob = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
+                        blob.contains(&g_low)
+                            || self
+                                .stats
+                                .rich_genres
+                                .iter()
+                                .find(|g| g.name.eq_ignore_ascii_case(&genre_name))
+                                .is_some_and(|g| {
+                                    g.artists
+                                        .iter()
+                                        .any(|a| t.artist.to_lowercase().contains(&a.to_lowercase()))
+                                })
+                    })
+                    .take(30)
+                    .map(|t| PlayableTrack {
+                        title: t.title.clone(),
+                        artist: t.artist.clone(),
+                        album: t.album.clone(),
+                        artwork_url: t.artwork_url.clone(),
+                        video_id: t.video_id.clone(),
+                        playback_url: String::new(),
+                        playback_mime_type: String::new(),
+                        duration_ms: (t.duration_ms / t.plays.max(1) as i64).max(0) as u64,
+                        album_browse_id: String::new(),
+                    })
+                    .collect();
+                if let Some(first) = queue.first().cloned() {
+                    self.pending_resume_ms = None;
+                    self.radio_seeds.clear();
+                    self.radio_inflight_seed = None;
+                    self.endless_radio_pending_advance = false;
+                    self.audio.set_queue(queue, 0);
+                    self.sync_snap_queue();
+                    self.refresh_snap();
+                    return self.start_playing_track(first);
+                }
+                self.nav = NavDestination::Search;
+                self.detail = DetailView::None;
+                self.sync_detail_queue();
+                self.search_filter = SearchFilter::Songs;
+                self.search_query = genre_name;
+                self.run_search()
+            }
             Message::ToggleDynamicAccent => {
                 self.prefs.lw_dynamic_accent = !self.prefs.lw_dynamic_accent;
                 self.top_fade_cache.clear();
@@ -3664,7 +4442,7 @@ impl LastWaveApp {
     }
 
     fn navigate_to(&mut self, dest: NavDestination, detail: DetailView) {
-        if self.nav != dest || std::mem::discriminant(&self.detail) != std::mem::discriminant(&detail) {
+        if self.nav != dest || !same_detail_target(&self.detail, &detail) {
             self.nav_back.push((self.nav, self.detail.clone()));
             if self.nav_back.len() > 32 {
                 self.nav_back.remove(0);
@@ -3702,6 +4480,135 @@ impl LastWaveApp {
                 .unwrap_or_else(empty_track_queue),
             DetailView::None => empty_track_queue(),
         };
+        self.artist_video_queue = match &self.detail {
+            DetailView::Artist(a) if !a.videos.is_empty() => Arc::new(a.videos.clone()),
+            _ => empty_track_queue(),
+        };
+        if !matches!(self.detail, DetailView::Artist(_)) {
+            self.artist_banner = None;
+        }
+    }
+
+    pub(crate) fn artist_discography_items<'a>(
+        &self,
+        artist: &'a YtArtistPage,
+    ) -> Vec<&'a YouTubeMusicEntity> {
+        match self.artist_discography_tab {
+            ArtistDiscographyTab::Albums => artist.albums.iter().collect(),
+            ArtistDiscographyTab::SinglesAndEps => artist.singles.iter().collect(),
+            ArtistDiscographyTab::PopularReleases => {
+                let mut seen = HashSet::new();
+                let mut out = Vec::with_capacity(artist.albums.len() + artist.singles.len());
+                for item in artist.albums.iter().chain(artist.singles.iter()) {
+                    let key = if !item.browse_id.is_empty() {
+                        item.browse_id.as_str()
+                    } else {
+                        item.name.as_str()
+                    };
+                    if seen.insert(key) {
+                        out.push(item);
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    pub(crate) fn artist_liked_tracks(&self, artist_name: &str) -> Vec<PlayableTrack> {
+        let target = lastwave_core::primary_artist_name(artist_name)
+            .trim()
+            .to_lowercase();
+        if target.is_empty() {
+            return Vec::new();
+        }
+        self.liked_tracks
+            .iter()
+            .filter(|t| {
+                let ta = t.artist.to_lowercase();
+                let tp = lastwave_core::primary_artist_name(&t.artist)
+                    .trim()
+                    .to_lowercase();
+                tp == target || ta.split([',', '&', '×']).any(|part| part.trim() == target)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn prefetch_artist_discography(
+        &mut self,
+        artist: &YtArtistPage,
+        limit: usize,
+    ) -> Vec<Task<Message>> {
+        let mut tasks = Vec::new();
+        for ent in self.artist_discography_items(artist).into_iter().take(limit) {
+            if let Some(t) = self.maybe_fetch_artwork(&ent.artwork_url) {
+                tasks.push(t);
+            }
+        }
+        tasks
+    }
+
+    fn prefetch_artist_assets(&mut self, artist: &YtArtistPage) -> Vec<Task<Message>> {
+        let mut tasks = Vec::new();
+        if let Some(t) = self.maybe_fetch_artwork(&artist.artwork_url) {
+            tasks.push(t);
+        }
+        if !artist.banner_url.is_empty()
+            && self
+                .artist_banner
+                .as_ref()
+                .map(|(u, _)| u != &artist.banner_url)
+                .unwrap_or(true)
+        {
+            let banner_key = artist.banner_url.clone();
+            let fetch_url = artist_banner_fetch_url(&banner_key);
+            let http = shared_http_client().clone();
+            tasks.push(Task::perform(
+                async move {
+                    let raw = match http
+                        .get(&fetch_url)
+                        .timeout(Duration::from_secs(10))
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => r.bytes().await.ok().map(|b| b.to_vec()),
+                        _ => None,
+                    };
+                    let handle = match raw {
+                        Some(bytes) => tokio::task::spawn_blocking(move || downscale_banner(bytes))
+                            .await
+                            .ok()
+                            .flatten(),
+                        None => None,
+                    };
+                    (banner_key, handle)
+                },
+                |(u, h)| Message::ArtistBannerLoaded(u, h),
+            ));
+        }
+        for t in artist.songs.iter().take(12) {
+            if let Some(task) = self.maybe_fetch_artwork(&t.artwork_url) {
+                tasks.push(task);
+            }
+        }
+        tasks.extend(self.prefetch_artist_discography(artist, 18));
+        for e in artist
+            .featured_on
+            .iter()
+            .take(8)
+            .chain(artist.artist_playlists.iter().take(8))
+            .chain(artist.related_artists.iter().take(10))
+        {
+            if let Some(task) = self.maybe_fetch_artwork(&e.artwork_url) {
+                tasks.push(task);
+            }
+        }
+        for v in artist.videos.iter().take(8) {
+            if let Some(task) = self.maybe_fetch_artwork(&v.artwork_url) {
+                tasks.push(task);
+            }
+        }
+        tasks
     }
 
     fn reset_track_list_scroll(&mut self) -> Task<Message> {
@@ -3751,13 +4658,30 @@ impl LastWaveApp {
         });
     }
 
-    fn queue_track_item(&mut self, track: PlayableTrack) {
-        self.context_menu = None;
-        self.audio.append_tracks([track.clone()], None);
-        self.sync_snap_queue();
-        self.refresh_snap();
-        self.persist_session_now();
-        self.status_banner = Some(format!("Added \"{}\" to queue", track.title));
+    fn prefetch_stats_artwork(&mut self) -> Vec<Task<Message>> {
+        let mut urls: Vec<String> = Vec::new();
+        for t in self.stats.rich_tracks.iter().take(16) {
+            urls.push(t.artwork_url.clone());
+        }
+        for a in self.stats.rich_artists.iter().take(16) {
+            urls.push(a.artwork_url.clone());
+        }
+        for al in self.stats.rich_albums.iter().take(12) {
+            urls.push(al.artwork_url.clone());
+        }
+        for na in self.stats.new_artists.iter().take(10) {
+            urls.push(na.artwork_url.clone());
+        }
+        for rp in self.stats.recent_plays.iter().take(12) {
+            urls.push(rp.artwork_url.clone());
+        }
+        let mut tasks = Vec::new();
+        for u in urls {
+            if let Some(task) = self.maybe_fetch_artwork(&u) {
+                tasks.push(task);
+            }
+        }
+        tasks
     }
 
     fn add_track_to_first_playlist(&mut self, track: &PlayableTrack) {
@@ -5130,6 +6054,49 @@ fn compact_artwork_url(url: &str) -> String {
         return url.replacen("ab67616d0000b273", "ab67616d00001e02", 1);
     }
     url.to_string()
+}
+
+fn same_detail_target(a: &DetailView, b: &DetailView) -> bool {
+    match (a, b) {
+        (DetailView::None, DetailView::None) => true,
+        (DetailView::Album(x), DetailView::Album(y)) => x.browse_id == y.browse_id,
+        (DetailView::Artist(x), DetailView::Artist(y)) => x.browse_id == y.browse_id,
+        (DetailView::Playlist(x), DetailView::Playlist(y)) => x.id == y.id,
+        (DetailView::SavedPlaylist(x), DetailView::SavedPlaylist(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn artist_banner_fetch_url(url: &str) -> String {
+    if (url.contains("googleusercontent.com") || url.contains("ggpht.com"))
+        && let Some(eq_idx) = url.rfind('=')
+    {
+        let suffix = &url[eq_idx + 1..];
+        if (suffix.starts_with('w') || suffix.starts_with('s'))
+            && suffix.chars().any(|c| c.is_ascii_digit())
+        {
+            return format!("{}=w1080-h450-p-l88-rj", &url[..eq_idx]);
+        }
+    }
+    url.to_string()
+}
+
+fn downscale_banner(bytes: Vec<u8>) -> Option<iced_image::Handle> {
+    if let Ok(img) = image::load_from_memory(&bytes) {
+        let (w, h) = (img.width(), img.height());
+        let resized = if w > 1080 || h > 480 {
+            img.thumbnail(1080, 480)
+        } else {
+            img
+        };
+        let rgba = resized.to_rgba8();
+        return Some(iced_image::Handle::from_rgba(
+            rgba.width(),
+            rgba.height(),
+            rgba.into_raw(),
+        ));
+    }
+    None
 }
 
 fn downscale_artwork(bytes: Vec<u8>) -> ArtworkPayload {

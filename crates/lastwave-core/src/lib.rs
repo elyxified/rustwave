@@ -11,8 +11,9 @@ pub use artist_parser::{
     split_artist_credits,
 };
 pub use database::{
-    AppDatabase, LocalPlayEntry, LocalStatsSummary, PendingListen, PodcastProgressRow,
-    SavedPlaylist, StreamCacheEntry,
+    AlbumStatRow, AppDatabase, ArtistStatRow, GenreStatRow, ListeningPersonality, LocalPlayEntry,
+    LocalStatsSummary, PendingListen, PodcastProgressRow, SavedPlaylist, StatsTimeRange,
+    StreamCacheEntry, TrackStatRow,
 };
 pub use http::shared_http_client;
 pub use models::{

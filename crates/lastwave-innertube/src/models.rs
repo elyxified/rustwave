@@ -60,8 +60,32 @@ pub struct YtArtistPage {
     pub browse_id: String,
     pub name: String,
     pub artwork_url: String,
+    #[serde(default)]
+    pub banner_url: String,
     pub subscribers: String,
+    #[serde(default)]
+    pub monthly_listeners: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub shuffle_playlist_id: String,
+    #[serde(default)]
+    pub radio_playlist_id: String,
     pub songs: Vec<PlayableTrack>,
+    #[serde(default)]
+    pub song_play_counts: Vec<String>,
+    #[serde(default)]
+    pub albums: Vec<YouTubeMusicEntity>,
+    #[serde(default)]
+    pub singles: Vec<YouTubeMusicEntity>,
+    #[serde(default)]
+    pub featured_on: Vec<YouTubeMusicEntity>,
+    #[serde(default)]
+    pub artist_playlists: Vec<YouTubeMusicEntity>,
+    #[serde(default)]
+    pub videos: Vec<PlayableTrack>,
+    #[serde(default)]
+    pub related_artists: Vec<YouTubeMusicEntity>,
     pub shelves: Vec<YtHomeShelf>,
 }
 

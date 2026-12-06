@@ -60,6 +60,111 @@ pub struct LocalPlayEntry {
     pub album: String,
     pub duration_ms: i64,
     pub played_at_millis: i64,
+    #[serde(default)]
+    pub artwork_url: String,
+    #[serde(default)]
+    pub date_label: String,
+    #[serde(default)]
+    pub time_label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StatsTimeRange {
+    Today,
+    Days7,
+    Days30,
+    Days90,
+    Months12,
+    AllTime,
+}
+
+impl StatsTimeRange {
+    pub const ALL: [Self; 6] = [
+        Self::Today,
+        Self::Days7,
+        Self::Days30,
+        Self::Days90,
+        Self::Months12,
+        Self::AllTime,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Days7 => "7 Days",
+            Self::Days30 => "30 Days",
+            Self::Days90 => "90 Days",
+            Self::Months12 => "12 Months",
+            Self::AllTime => "All Time",
+        }
+    }
+
+    pub fn window_days(self) -> usize {
+        match self {
+            Self::Today => 1,
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+            Self::Days90 => 90,
+            Self::Months12 => 365,
+            Self::AllTime => 365,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackStatRow {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub artwork_url: String,
+    pub video_id: String,
+    pub plays: usize,
+    pub duration_ms: i64,
+    pub last_played_millis: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArtistStatRow {
+    pub name: String,
+    pub artwork_url: String,
+    pub plays: usize,
+    pub track_count: usize,
+    pub duration_ms: i64,
+    pub last_played_millis: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AlbumStatRow {
+    pub name: String,
+    pub artist: String,
+    pub artwork_url: String,
+    pub plays: usize,
+    pub track_count: usize,
+    pub duration_ms: i64,
+    pub last_played_millis: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GenreStatRow {
+    pub name: String,
+    pub plays: usize,
+    pub duration_ms: i64,
+    pub song_count: usize,
+    pub share_pct: usize,
+    pub artists: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListeningPersonality {
+    pub explorer_pct: usize,
+    pub explorer_sub: String,
+    pub variety_pct: usize,
+    pub variety_sub: String,
+    pub rhythm_title: String,
+    pub rhythm_pct: usize,
+    pub rhythm_sub: String,
+    pub loyalist_pct: usize,
+    pub loyalist_sub: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,16 +179,45 @@ pub struct PendingListen {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalStatsSummary {
+    pub range_label: String,
+    pub window_days: usize,
+    pub active_days: usize,
     pub total_plays: usize,
     pub total_duration_ms: i64,
     pub unmeasured_plays: usize,
     pub unique_artists: usize,
     pub unique_tracks: usize,
+    pub unique_albums: usize,
+    pub current_streak_days: usize,
+    pub longest_streak_days: usize,
+    pub new_artists_count: usize,
+    pub new_artists: Vec<ArtistStatRow>,
+    pub session_count: usize,
+    pub avg_tracks_per_session: f32,
+    pub longest_session_tracks: usize,
+    pub peak_hour: u8,
+    pub replay_pct: usize,
+    pub top5_plays: usize,
+    pub personality: ListeningPersonality,
     pub top_artists: Vec<(String, usize)>,
     pub top_tracks: Vec<(String, String, usize)>,
     pub top_albums: Vec<(String, String, usize)>,
+    pub rich_tracks: Vec<TrackStatRow>,
+    pub rich_artists: Vec<ArtistStatRow>,
+    pub rich_albums: Vec<AlbumStatRow>,
+    pub rich_genres: Vec<GenreStatRow>,
+    pub recent_plays: Vec<LocalPlayEntry>,
     pub hourly: Vec<(u8, usize)>,
     pub daily: Vec<(String, usize)>,
+    /// `(YYYY-MM-DD, plays, duration_ms)`
+    pub daily_bars: Vec<(String, usize, i64)>,
+    /// `[weekday 0=Mon..6=Sun][hour 0..23]`
+    pub clock_grid: [[usize; 24]; 7],
+    /// Past ~364 days `(YYYY-MM-DD, plays)` ordered oldest -> newest
+    pub year_grid: Vec<(String, usize)>,
+    pub year_total_plays: usize,
+    pub year_active_days: usize,
+    pub year_max_day: usize,
 }
 
 /// Persistent SQLite storage mirroring LastWave Desktop's 11-version schema.
@@ -704,7 +838,9 @@ impl AppDatabase {
     pub fn load_recent_plays(&self, limit: usize) -> Vec<LocalPlayEntry> {
         let conn = self.conn.lock();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT title, artist, album, duration_ms, played_at_millis
+            "SELECT title, artist, album, duration_ms, played_at_millis,
+                    strftime('%Y-%m-%d', played_at_millis / 1000, 'unixepoch', 'localtime'),
+                    strftime('%H:%M', played_at_millis / 1000, 'unixepoch', 'localtime')
              FROM local_plays ORDER BY id DESC LIMIT ?1;",
         ) else {
             return Vec::new();
@@ -716,6 +852,9 @@ impl AppDatabase {
                 album: r.get(2)?,
                 duration_ms: r.get(3)?,
                 played_at_millis: r.get(4)?,
+                artwork_url: String::new(),
+                date_label: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                time_label: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
             })
         }) else {
             return Vec::new();
@@ -723,113 +862,676 @@ impl AppDatabase {
         rows.filter_map(|r| r.ok()).collect()
     }
 
+    pub fn load_plays_for_date(&self, date_yyyy_mm_dd: &str) -> Vec<LocalPlayEntry> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT title, artist, album, duration_ms, played_at_millis,
+                    strftime('%Y-%m-%d', played_at_millis / 1000, 'unixepoch', 'localtime') as d,
+                    strftime('%H:%M', played_at_millis / 1000, 'unixepoch', 'localtime')
+             FROM local_plays
+             WHERE d = ?1
+             ORDER BY played_at_millis DESC;",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([date_yyyy_mm_dd], |r| {
+            Ok(LocalPlayEntry {
+                title: r.get(0)?,
+                artist: r.get(1)?,
+                album: r.get(2)?,
+                duration_ms: r.get(3)?,
+                played_at_millis: r.get(4)?,
+                artwork_url: String::new(),
+                date_label: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                time_label: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    pub fn get_local_stats_summary_for_range(&self, range: StatsTimeRange) -> LocalStatsSummary {
+        let conn = self.conn.lock();
+        let since_millis = match range {
+            StatsTimeRange::Today => conn
+                .query_row(
+                    "SELECT CAST(strftime('%s', 'now', 'localtime', 'start of day', 'utc') AS INTEGER) * 1000;",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok(),
+            StatsTimeRange::Days7 => Some(Self::now_ms() - 7 * 86_400_000),
+            StatsTimeRange::Days30 => Some(Self::now_ms() - 30 * 86_400_000),
+            StatsTimeRange::Days90 => Some(Self::now_ms() - 90 * 86_400_000),
+            StatsTimeRange::Months12 => Some(Self::now_ms() - 365 * 86_400_000),
+            StatsTimeRange::AllTime => None,
+        };
+        drop(conn);
+        let mut s = self.get_local_stats_summary(since_millis);
+        s.range_label = range.label().to_string();
+        if range != StatsTimeRange::AllTime {
+            s.window_days = range.window_days();
+        }
+        s
+    }
+
     pub fn get_local_stats_summary(&self, since_millis: Option<i64>) -> LocalStatsSummary {
+        const FALLBACK_TRACK_MS: i64 = 210_000;
         let conn = self.conn.lock();
         let mut summary = LocalStatsSummary::default();
+        summary.range_label = "All Time".to_string();
+
+        // Build fast artwork & videoId lookup maps from match_cache, downloaded_tracks, liked_tracks.
+        let mut track_art: HashMap<String, (String, String, String)> = HashMap::new(); // key -> (art, vid, album)
+        let mut artist_art: HashMap<String, String> = HashMap::new();
+        let mut album_art: HashMap<String, String> = HashMap::new();
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT key, title, artist, album, artwork_url, video_id FROM match_cache WHERE artwork_url != '';",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (k, _t, a, al, art, vid) in rows.flatten() {
+                    track_art.entry(k).or_insert((art.clone(), vid, al.clone()));
+                    for single in split_artist_credits(&a) {
+                        artist_art.entry(single.to_lowercase()).or_insert_with(|| art.clone());
+                    }
+                    if !al.is_empty() {
+                        album_art
+                            .entry(format!("{}|{}", al.to_lowercase(), a.to_lowercase()))
+                            .or_insert_with(|| art.clone());
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT title, artist, album, artwork_url FROM downloaded_tracks WHERE artwork_url != '';",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                for (t, a, al, art) in rows.flatten() {
+                    let k = Self::match_cache_key(&t, &a);
+                    track_art.entry(k).or_insert((art.clone(), String::new(), al.clone()));
+                    for single in split_artist_credits(&a) {
+                        artist_art.entry(single.to_lowercase()).or_insert_with(|| art.clone());
+                    }
+                    if !al.is_empty() {
+                        album_art
+                            .entry(format!("{}|{}", al.to_lowercase(), a.to_lowercase()))
+                            .or_insert_with(|| art.clone());
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT track_json FROM liked_tracks;") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(t) = serde_json::from_str::<PlayableTrack>(&raw) {
+                        if !t.artwork_url.is_empty() {
+                            let k = Self::match_cache_key(&t.title, &t.artist);
+                            track_art.entry(k).or_insert((
+                                t.artwork_url.clone(),
+                                t.video_id.clone(),
+                                t.album.clone(),
+                            ));
+                            for single in split_artist_credits(&t.artist) {
+                                artist_art
+                                    .entry(single.to_lowercase())
+                                    .or_insert_with(|| t.artwork_url.clone());
+                            }
+                            if !t.album.is_empty() {
+                                album_art
+                                    .entry(format!(
+                                        "{}|{}",
+                                        t.album.to_lowercase(),
+                                        t.artist.to_lowercase()
+                                    ))
+                                    .or_insert_with(|| t.artwork_url.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // First-seen timestamp per artist (all time) for Discovery / New Discoveries.
+        let mut artist_first_seen: HashMap<String, i64> = HashMap::new();
+        let mut all_active_dates: HashSet<i64> = HashSet::new();
+        let mut year_day_counts: HashMap<String, usize> = HashMap::new();
+        let today_local = conn
+            .query_row(
+                "SELECT strftime('%Y-%m-%d', 'now', 'localtime');",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap_or_else(|_| "1970-01-01".to_string());
+        let today_day_num = parse_ymd_days(&today_local).unwrap_or(0);
+        let year_cutoff_ms = Self::now_ms() - 365 * 86_400_000;
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT artist, played_at_millis,
+                    strftime('%Y-%m-%d', played_at_millis / 1000, 'unixepoch', 'localtime')
+             FROM local_plays;",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            }) {
+                for (artist_raw, ts, date_opt) in rows.flatten() {
+                    for single in split_artist_credits(&artist_raw) {
+                        let key = single.to_lowercase();
+                        artist_first_seen
+                            .entry(key)
+                            .and_modify(|prev| *prev = (*prev).min(ts))
+                            .or_insert(ts);
+                    }
+                    if let Some(d_str) = date_opt {
+                        if let Some(dn) = parse_ymd_days(&d_str) {
+                            all_active_dates.insert(dn);
+                        }
+                        if ts >= year_cutoff_ms {
+                            *year_day_counts.entry(d_str).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute current & longest streaks across all recorded local dates.
+        let (cur_streak, longest_streak) = compute_streaks(&all_active_dates, today_day_num);
+        summary.current_streak_days = cur_streak;
+        summary.longest_streak_days = longest_streak;
+
+        // Build 364-day year heatmap oldest -> newest.
+        let mut year_grid = Vec::with_capacity(364);
+        let mut y_total = 0usize;
+        let mut y_days = 0usize;
+        let mut y_max = 0usize;
+        for offset in (0..364).rev() {
+            let d_str = format_days_ymd(today_day_num - offset);
+            let cnt = year_day_counts.get(&d_str).copied().unwrap_or(0);
+            y_total += cnt;
+            if cnt > 0 {
+                y_days += 1;
+                y_max = y_max.max(cnt);
+            }
+            year_grid.push((d_str, cnt));
+        }
+        summary.year_grid = year_grid;
+        summary.year_total_plays = y_total;
+        summary.year_active_days = y_days;
+        summary.year_max_day = y_max;
+
+        // Query plays inside active range ordered newest -> oldest.
         let where_clause = match since_millis {
             Some(ms) => format!("WHERE played_at_millis >= {ms}"),
             None => String::new(),
         };
-
-        let total_sql = format!(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN duration_ms <= 0 THEN 1 ELSE 0 END), 0)
-             FROM local_plays {where_clause};"
+        let plays_sql = format!(
+            "SELECT title, artist, album, duration_ms, played_at_millis,
+                    strftime('%Y-%m-%d', played_at_millis / 1000, 'unixepoch', 'localtime'),
+                    CAST(strftime('%w', played_at_millis / 1000, 'unixepoch', 'localtime') AS INTEGER),
+                    CAST(strftime('%H', played_at_millis / 1000, 'unixepoch', 'localtime') AS INTEGER),
+                    strftime('%H:%M', played_at_millis / 1000, 'unixepoch', 'localtime')
+             FROM local_plays {where_clause}
+             ORDER BY played_at_millis DESC, id DESC;"
         );
-        if let Ok((cnt, dur_ms, unm)) = conn.query_row(&total_sql, [], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-        }) {
-            summary.total_plays = cnt.max(0) as usize;
-            summary.total_duration_ms = dur_ms;
-            summary.unmeasured_plays = unm.max(0) as usize;
+
+        #[derive(Default)]
+        struct TrackAcc {
+            title: String,
+            artist: String,
+            album: String,
+            artwork_url: String,
+            video_id: String,
+            plays: usize,
+            duration_ms: i64,
+            last_ms: i64,
+        }
+        #[derive(Default)]
+        struct ArtistAcc {
+            name: String,
+            artwork_url: String,
+            plays: usize,
+            tracks: HashSet<String>,
+            duration_ms: i64,
+            last_ms: i64,
+        }
+        #[derive(Default)]
+        struct AlbumAcc {
+            name: String,
+            artist: String,
+            artwork_url: String,
+            plays: usize,
+            tracks: HashSet<String>,
+            duration_ms: i64,
+            last_ms: i64,
+        }
+        #[derive(Default)]
+        struct GenreAcc {
+            name: String,
+            plays: usize,
+            duration_ms: i64,
+            songs: HashSet<String>,
+            artists: HashSet<String>,
         }
 
-        let unique_sql = format!(
-            "SELECT COUNT(DISTINCT lower(title || '|' || artist)) FROM local_plays {where_clause};"
-        );
-        if let Ok(u) = conn.query_row(&unique_sql, [], |r| r.get::<_, i64>(0)) {
-            summary.unique_tracks = u.max(0) as usize;
-        }
+        let mut track_map: HashMap<String, TrackAcc> = HashMap::new();
+        let mut artist_map: HashMap<String, ArtistAcc> = HashMap::new();
+        let mut album_map: HashMap<String, AlbumAcc> = HashMap::new();
+        let mut genre_map: HashMap<String, GenreAcc> = HashMap::new();
+        let mut daily_map: HashMap<String, (usize, i64)> = HashMap::new();
+        let mut hourly_counts = [0usize; 24];
+        let mut clock_grid = [[0usize; 24]; 7];
+        let mut active_day_set: HashSet<String> = HashSet::new();
+        let mut play_timestamps: Vec<i64> = Vec::new();
+        let mut recent_plays: Vec<LocalPlayEntry> = Vec::new();
+        let mut min_ts_in_range: Option<i64> = None;
 
-        let artist_sql = format!(
-            "SELECT artist, COUNT(*) FROM local_plays {where_clause} GROUP BY artist;"
-        );
-        let mut artist_counts: HashMap<String, usize> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(&artist_sql) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            }) {
-                for row in rows.flatten() {
-                    let cnt = row.1.max(0) as usize;
-                    for single in split_artist_credits(&row.0) {
-                        *artist_counts.entry(single).or_default() += cnt;
-                    }
-                }
-            }
-        }
-        summary.unique_artists = artist_counts.len();
-        let mut sorted_artists: Vec<(String, usize)> = artist_counts.into_iter().collect();
-        sorted_artists.sort_by(|a, b| b.1.cmp(&a.1));
-        sorted_artists.truncate(100);
-        summary.top_artists = sorted_artists;
-
-        let tracks_sql = format!(
-            "SELECT title, artist, COUNT(*) as cnt FROM local_plays {where_clause}
-             GROUP BY lower(title || '|' || artist) ORDER BY cnt DESC LIMIT 100;"
-        );
-        if let Ok(mut stmt) = conn.prepare(&tracks_sql) {
+        if let Ok(mut stmt) = conn.prepare(&plays_sql) {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?.max(0) as usize,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             }) {
-                summary.top_tracks = rows.flatten().collect();
+                for (title, artist, album_raw, raw_dur, ts, date_opt, wday_opt, hr_opt, time_opt) in
+                    rows.flatten()
+                {
+                    summary.total_plays += 1;
+                    if raw_dur > 0 {
+                        summary.total_duration_ms += raw_dur;
+                    } else {
+                        summary.unmeasured_plays += 1;
+                    }
+                    let eff_dur = if raw_dur > 0 { raw_dur } else { FALLBACK_TRACK_MS };
+                    min_ts_in_range = Some(min_ts_in_range.map_or(ts, |m| m.min(ts)));
+                    play_timestamps.push(ts);
+
+                    let tkey = Self::match_cache_key(&title, &artist);
+                    let cached_meta = track_art.get(&tkey);
+                    let art_url = cached_meta
+                        .map(|m| m.0.clone())
+                        .or_else(|| {
+                            split_artist_credits(&artist)
+                                .into_iter()
+                                .find_map(|s| artist_art.get(&s.to_lowercase()).cloned())
+                        })
+                        .unwrap_or_default();
+                    let vid = cached_meta.map(|m| m.1.clone()).unwrap_or_default();
+                    let album = if !album_raw.is_empty() {
+                        album_raw
+                    } else {
+                        cached_meta.map(|m| m.2.clone()).unwrap_or_default()
+                    };
+
+                    if recent_plays.len() < 300 {
+                        recent_plays.push(LocalPlayEntry {
+                            title: title.clone(),
+                            artist: artist.clone(),
+                            album: album.clone(),
+                            duration_ms: eff_dur,
+                            played_at_millis: ts,
+                            artwork_url: art_url.clone(),
+                            date_label: date_opt.clone().unwrap_or_default(),
+                            time_label: time_opt.unwrap_or_default(),
+                        });
+                    }
+
+                    if let Some(d_str) = date_opt {
+                        active_day_set.insert(d_str.clone());
+                        let de = daily_map.entry(d_str).or_insert((0, 0));
+                        de.0 += 1;
+                        de.1 += eff_dur;
+                    }
+                    if let Some(hr) = hr_opt {
+                        let h = (hr.rem_euclid(24)) as usize;
+                        hourly_counts[h] += 1;
+                        if let Some(w) = wday_opt {
+                            // SQLite %w: 0=Sun..6=Sat -> Mon=0..Sun=6
+                            let mon_idx = ((w + 6).rem_euclid(7)) as usize;
+                            clock_grid[mon_idx][h] += 1;
+                        }
+                    }
+
+                    // Track aggregate
+                    let te = track_map.entry(tkey.clone()).or_insert_with(|| TrackAcc {
+                        title: title.clone(),
+                        artist: artist.clone(),
+                        album: album.clone(),
+                        artwork_url: art_url.clone(),
+                        video_id: vid.clone(),
+                        ..Default::default()
+                    });
+                    te.plays += 1;
+                    te.duration_ms += eff_dur;
+                    te.last_ms = te.last_ms.max(ts);
+                    if te.artwork_url.is_empty() && !art_url.is_empty() {
+                        te.artwork_url = art_url.clone();
+                    }
+
+                    // Artist aggregate (split collabs like LastWave)
+                    for single in split_artist_credits(&artist) {
+                        let akey = single.to_lowercase();
+                        let a_art = artist_art
+                            .get(&akey)
+                            .cloned()
+                            .unwrap_or_else(|| art_url.clone());
+                        let ae = artist_map.entry(akey).or_insert_with(|| ArtistAcc {
+                            name: single.clone(),
+                            artwork_url: a_art.clone(),
+                            ..Default::default()
+                        });
+                        ae.plays += 1;
+                        ae.duration_ms += eff_dur;
+                        ae.tracks.insert(tkey.clone());
+                        ae.last_ms = ae.last_ms.max(ts);
+                        if ae.artwork_url.is_empty() && !a_art.is_empty() {
+                            ae.artwork_url = a_art;
+                        }
+                    }
+
+                    // Album aggregate
+                    if !album.is_empty() {
+                        let al_key = format!("{}|{}", album.to_lowercase(), artist.to_lowercase());
+                        let al_art = album_art
+                            .get(&al_key)
+                            .cloned()
+                            .unwrap_or_else(|| art_url.clone());
+                        let ale = album_map.entry(al_key).or_insert_with(|| AlbumAcc {
+                            name: album.clone(),
+                            artist: artist.clone(),
+                            artwork_url: al_art.clone(),
+                            ..Default::default()
+                        });
+                        ale.plays += 1;
+                        ale.duration_ms += eff_dur;
+                        ale.tracks.insert(tkey.clone());
+                        ale.last_ms = ale.last_ms.max(ts);
+                    }
+
+                    // Genre inference from track/artist/album text & artist catalog hints
+                    for g_name in classify_local_genres(&title, &artist, &album) {
+                        let ge = genre_map.entry(g_name.clone()).or_insert_with(|| GenreAcc {
+                            name: g_name,
+                            ..Default::default()
+                        });
+                        ge.plays += 1;
+                        ge.duration_ms += eff_dur;
+                        ge.songs.insert(tkey.clone());
+                        for single in split_artist_credits(&artist) {
+                            ge.artists.insert(single);
+                        }
+                    }
+                }
             }
         }
 
-        let album_where = if where_clause.is_empty() {
-            "WHERE album != ''".to_string()
+        // Convert totals to consistent measured+fallback ms when computing time KPIs.
+        let total_effective_ms = summary.total_duration_ms
+            + (summary.unmeasured_plays as i64) * FALLBACK_TRACK_MS;
+        summary.total_duration_ms = total_effective_ms;
+
+        summary.active_days = active_day_set.len();
+        if let Some(min_ts) = min_ts_in_range {
+            let span_days = ((Self::now_ms() - min_ts).max(0) / 86_400_000 + 1) as usize;
+            summary.window_days = span_days.max(summary.active_days).max(1);
         } else {
-            format!("{where_clause} AND album != ''")
-        };
-        let albums_sql = format!(
-            "SELECT album, artist, COUNT(*) as cnt FROM local_plays {album_where}
-             GROUP BY lower(album || '|' || artist) ORDER BY cnt DESC LIMIT 100;"
-        );
-        if let Ok(mut stmt) = conn.prepare(&albums_sql) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?.max(0) as usize,
-                ))
-            }) {
-                summary.top_albums = rows.flatten().collect();
-            }
+            summary.window_days = summary.active_days.max(1);
         }
 
-        let hourly_sql = format!(
-            "SELECT strftime('%H', played_at_millis / 1000, 'unixepoch', 'localtime') as hr,
-                    COUNT(*)
-             FROM local_plays {where_clause} GROUP BY hr ORDER BY hr ASC;"
-        );
-        let mut hourly_map: HashMap<u8, usize> = (0..24).map(|h| (h, 0)).collect();
-        if let Ok(mut stmt) = conn.prepare(&hourly_sql) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
-            }) {
-                for (hr_opt, cnt) in rows.flatten() {
-                    if let Some(hr) = hr_opt.and_then(|s| s.parse::<u8>().ok()) {
-                        hourly_map.insert(hr, cnt.max(0) as usize);
-                    }
+        // Sessions calculation (gap > 30 minutes starts a new session).
+        play_timestamps.sort_unstable();
+        let mut sessions = 0usize;
+        let mut longest_sess = 0usize;
+        let mut cur_sess = 0usize;
+        let mut prev_ts: Option<i64> = None;
+        for ts in play_timestamps {
+            if let Some(p) = prev_ts {
+                if ts - p > 30 * 60 * 1000 {
+                    sessions += 1;
+                    longest_sess = longest_sess.max(cur_sess);
+                    cur_sess = 1;
+                } else {
+                    cur_sess += 1;
                 }
+            } else {
+                sessions = 1;
+                cur_sess = 1;
+            }
+            prev_ts = Some(ts);
+        }
+        longest_sess = longest_sess.max(cur_sess);
+        summary.session_count = sessions;
+        summary.longest_session_tracks = longest_sess;
+        summary.avg_tracks_per_session = if sessions > 0 {
+            summary.total_plays as f32 / sessions as f32
+        } else {
+            0.0
+        };
+
+        // Hourly & Peak Hour
+        let mut peak_hr = 0u8;
+        let mut peak_cnt = 0usize;
+        for (h, &cnt) in hourly_counts.iter().enumerate() {
+            if cnt > peak_cnt {
+                peak_cnt = cnt;
+                peak_hr = h as u8;
             }
         }
-        summary.hourly = (0..24).map(|h| (h, hourly_map[&h])).collect();
+        summary.peak_hour = peak_hr;
+        summary.hourly = hourly_counts
+            .iter()
+            .enumerate()
+            .map(|(h, &c)| (h as u8, c))
+            .collect();
+        summary.clock_grid = clock_grid;
 
+        // Build daily bars oldest -> newest up to 31 active/range days
+        let mut daily_sorted: Vec<(String, usize, i64)> = daily_map
+            .into_iter()
+            .map(|(d, (c, ms))| (d, c, ms))
+            .collect();
+        daily_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        summary.daily = daily_sorted.iter().map(|(d, c, _)| (d.clone(), *c)).collect();
+        summary.daily_bars = daily_sorted;
+
+        // Sort Tracks, Artists, Albums, Genres
+        let mut tracks: Vec<TrackStatRow> = track_map
+            .into_values()
+            .map(|t| TrackStatRow {
+                title: t.title,
+                artist: t.artist,
+                album: t.album,
+                artwork_url: t.artwork_url,
+                video_id: t.video_id,
+                plays: t.plays,
+                duration_ms: t.duration_ms,
+                last_played_millis: t.last_ms,
+            })
+            .collect();
+        tracks.sort_by(|a, b| b.plays.cmp(&a.plays).then(b.last_played_millis.cmp(&a.last_played_millis)));
+        summary.unique_tracks = tracks.len();
+        summary.top_tracks = tracks
+            .iter()
+            .take(100)
+            .map(|t| (t.title.clone(), t.artist.clone(), t.plays))
+            .collect();
+        summary.top5_plays = tracks.iter().take(5).map(|t| t.plays).sum();
+        summary.replay_pct = if summary.total_plays > 0 {
+            ((summary.top5_plays * 100) / summary.total_plays).min(100)
+        } else {
+            0
+        };
+        tracks.truncate(200);
+        summary.rich_tracks = tracks;
+
+        let mut artists: Vec<ArtistStatRow> = artist_map
+            .into_values()
+            .map(|a| ArtistStatRow {
+                name: a.name,
+                artwork_url: a.artwork_url,
+                plays: a.plays,
+                track_count: a.tracks.len(),
+                duration_ms: a.duration_ms,
+                last_played_millis: a.last_ms,
+            })
+            .collect();
+        artists.sort_by(|a, b| b.plays.cmp(&a.plays).then(b.last_played_millis.cmp(&a.last_played_millis)));
+        summary.unique_artists = artists.len();
+        summary.top_artists = artists
+            .iter()
+            .take(100)
+            .map(|a| (a.name.clone(), a.plays))
+            .collect();
+
+        // Discovery: artists whose first-ever play landed in [discovery_cutoff..]
+        let discovery_cutoff = since_millis.unwrap_or_else(|| Self::now_ms() - 30 * 86_400_000);
+        let new_artists: Vec<ArtistStatRow> = artists
+            .iter()
+            .filter(|a| {
+                artist_first_seen
+                    .get(&a.name.to_lowercase())
+                    .is_some_and(|&first| first >= discovery_cutoff)
+            })
+            .cloned()
+            .collect();
+        summary.new_artists_count = new_artists.len();
+        summary.new_artists = new_artists.into_iter().take(24).collect();
+        artists.truncate(200);
+        summary.rich_artists = artists;
+
+        let mut albums: Vec<AlbumStatRow> = album_map
+            .into_values()
+            .map(|a| AlbumAcc { ..a })
+            .map(|a| AlbumStatRow {
+                name: a.name,
+                artist: a.artist,
+                artwork_url: a.artwork_url,
+                plays: a.plays,
+                track_count: a.tracks.len(),
+                duration_ms: a.duration_ms,
+                last_played_millis: a.last_ms,
+            })
+            .collect();
+        albums.sort_by(|a, b| b.plays.cmp(&a.plays).then(b.last_played_millis.cmp(&a.last_played_millis)));
+        summary.unique_albums = albums.len();
+        summary.top_albums = albums
+            .iter()
+            .take(100)
+            .map(|a| (a.name.clone(), a.artist.clone(), a.plays))
+            .collect();
+        albums.truncate(200);
+        summary.rich_albums = albums;
+
+        let total_genre_plays: usize = genre_map.values().map(|g| g.plays).sum();
+        let mut genres: Vec<GenreStatRow> = genre_map
+            .into_values()
+            .map(|g| {
+                let mut artist_list: Vec<String> = g.artists.into_iter().collect();
+                artist_list.sort();
+                artist_list.truncate(4);
+                let share_pct = if total_genre_plays > 0 {
+                    ((g.plays * 100) / total_genre_plays).max(1)
+                } else {
+                    0
+                };
+                GenreStatRow {
+                    name: g.name,
+                    plays: g.plays,
+                    duration_ms: g.duration_ms,
+                    song_count: g.songs.len(),
+                    share_pct,
+                    artists: artist_list,
+                }
+            })
+            .collect();
+        genres.sort_by(|a, b| b.plays.cmp(&a.plays));
+        genres.truncate(40);
+        summary.rich_genres = genres;
+
+        // Personality archetypes
+        let explorer_pct = if summary.unique_artists > 0 {
+            ((summary.new_artists_count * 100) / summary.unique_artists).min(100)
+        } else {
+            0
+        };
+        let variety_pct = if summary.total_plays > 0 {
+            ((summary.unique_tracks * 100) / summary.total_plays).min(100)
+        } else {
+            0
+        };
+        let top5_artist_plays: usize = summary.rich_artists.iter().take(5).map(|a| a.plays).sum();
+        let loyalist_pct = if summary.total_plays > 0 {
+            ((top5_artist_plays * 100) / summary.total_plays).min(100)
+        } else {
+            0
+        };
+        let (rhythm_title, rhythm_pct, rhythm_sub) = {
+            let early: usize = hourly_counts[5..11].iter().sum();
+            let day: usize = hourly_counts[11..17].iter().sum();
+            let eve: usize = hourly_counts[17..22].iter().sum();
+            let night: usize = hourly_counts[22..24].iter().sum::<usize>()
+                + hourly_counts[0..5].iter().sum::<usize>();
+            let tot = summary.total_plays.max(1);
+            let pairs = [
+                ("Early bird", early, "before 11 AM"),
+                ("Daytime listener", day, "11 AM–5 PM"),
+                ("Evening listener", eve, "5 PM–10 PM"),
+                ("Night owl", night, "after 10 PM"),
+            ];
+            let best = pairs.into_iter().max_by_key(|p| p.1).unwrap();
+            let pct = (best.1 * 100) / tot;
+            (
+                best.0.to_string(),
+                pct.min(100),
+                format!("{pct}% of plays {desc}", desc = best.2),
+            )
+        };
+        summary.personality = ListeningPersonality {
+            explorer_pct,
+            explorer_sub: format!(
+                "{} of {} artists new to you",
+                summary.new_artists_count, summary.unique_artists
+            ),
+            variety_pct,
+            variety_sub: format!(
+                "{} unique tracks across {} plays",
+                summary.unique_tracks, summary.total_plays
+            ),
+            rhythm_title,
+            rhythm_pct,
+            rhythm_sub,
+            loyalist_pct,
+            loyalist_sub: format!("{loyalist_pct}% of plays go to top 5 artists"),
+        };
+
+        summary.recent_plays = recent_plays;
         summary
     }
 
@@ -1304,4 +2006,129 @@ mod tests {
         let remaining = db.load_pending_lb_listens(10);
         assert_eq!(remaining[0].title, "Intro");
     }
+
+    #[test]
+    fn stats_summary_computes_sessions_streaks_clock_and_genres() {
+        let db = AppDatabase::in_memory().unwrap();
+        db.record_local_play("About You", "The 1975", "Being Funny", 327_000);
+        db.record_local_play("Midnight City (Indie Rock Mix)", "M83", "Hurry Up", 243_000);
+        let s = db.get_local_stats_summary_for_range(StatsTimeRange::Today);
+        assert_eq!(s.total_plays, 2);
+        assert_eq!(s.current_streak_days, 1);
+        assert_eq!(s.session_count, 1);
+        assert_eq!(s.rich_tracks.len(), 2);
+        assert!(!s.rich_genres.is_empty());
+        assert_eq!(s.year_grid.len(), 364);
+    }
+}
+
+fn parse_ymd_days(ymd: &str) -> Option<i64> {
+    let mut parts = ymd.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    Some(days_from_civil(y, m, d))
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn format_days_ymd(z: i64) -> String {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn compute_streaks(dates: &HashSet<i64>, today: i64) -> (usize, usize) {
+    if dates.is_empty() {
+        return (0, 0);
+    }
+    let mut sorted: Vec<i64> = dates.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut longest = 1usize;
+    let mut run = 1usize;
+    for w in sorted.windows(2) {
+        if w[1] == w[0] + 1 {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 1;
+        }
+    }
+    let mut cur = 0usize;
+    let mut cursor = if dates.contains(&today) {
+        today
+    } else {
+        today - 1
+    };
+    while dates.contains(&cursor) {
+        cur += 1;
+        cursor -= 1;
+    }
+    (cur, longest)
+}
+
+fn classify_local_genres(title: &str, artist: &str, album: &str) -> Vec<String> {
+    let blob = format!("{title} {artist} {album}").to_lowercase();
+    let kw_table: &[(&str, &[&str])] = &[
+        ("Alternative", &["alternative", "alt rock", "alt-rock", "grunge"]),
+        ("Indie Rock", &["indie", "shoegaze", "dream pop", "post-punk", "synthpop"]),
+        ("Pop", &["pop", "k-pop", "kpop", "synth-pop"]),
+        ("Hip-Hop", &["hip hop", "hip-hop", "hiphop", "rap", "trap", "drill"]),
+        ("R&B/Soul", &["r&b", "rnb", "soul", "funk", "neo-soul"]),
+        ("Pop Latino", &["latin", "latino", "reggaeton", "salsa", "bachata"]),
+        ("Bollywood", &["bollywood", "arijit", "pritam", "hindi", "film", "ost"]),
+        ("Electronic", &["electronic", "edm", "house", "techno", "trance", "dubstep", "synthwave"]),
+        ("Rock", &["rock", "metal", "punk", "classic rock"]),
+        ("Lo-fi", &["lofi", "lo-fi", "chillhop", "beats"]),
+        ("Jazz", &["jazz", "bebop", "bossa"]),
+        ("Soundtrack", &["soundtrack", "score", "ost", "theme"]),
+        ("Classical", &["classical", "orchestra", "symphony", "piano", "sonata"]),
+        ("Country", &["country", "americana", "bluegrass"]),
+        ("Folk", &["folk", "acoustic", "unplugged"]),
+    ];
+    let mut out = Vec::new();
+    for (label, needles) in kw_table {
+        if needles.iter().any(|n| blob.contains(n)) {
+            out.push((*label).to_string());
+        }
+    }
+    // Lightweight primary artist style fallback so Top Genres is informative offline too.
+    if out.is_empty() {
+        let a_low = artist.to_lowercase();
+        let artist_hints: &[(&[&str], &str)] = &[
+            (&["the 1975", "tame impala", "arctic monkeys", "the neighbourhood", "cig", "cigarettes after sex", "coldplay", "radiohead", "lana del rey"], "Alternative"),
+            (&["ariana grande", "taylor swift", "dua lipa", "billie eilish", "justin bieber", "sabrina carpenter", "olivia rodrigo"], "Pop"),
+            (&["the weeknd", "frank ocean", "sza", "daniel caesar", "giveon", "partynextdoor", "chase atlantic"], "R&B/Soul"),
+            (&["drake", "kendrick lamar", "kanye west", "ye", "travis scott", "playboi carti", "j. cole", "metro boomin", "future"], "Hip-Hop"),
+            (&["daft punk", "fred again", "justice", "skrillex", "kaytranada", "flume", "m83"], "Electronic"),
+            (&["bad bunny", "luis fonsi", "karol g", "feid", "rauw alejandro"], "Pop Latino"),
+            (&["arijit singh", "pritam", "atf", "atif aslam", "shreya ghoshal", "a.r. rahman", "anirudh"], "Bollywood"),
+            (&["beabadoobee", "clairo", "mac demarco", "men i trust", "beach house", "mitski"], "Indie Rock"),
+        ];
+        for (names, genre) in artist_hints {
+            if names.iter().any(|n| a_low.contains(n)) {
+                out.push((*genre).to_string());
+                break;
+            }
+        }
+    }
+    if out.is_empty() && !artist.trim().is_empty() {
+        out.push("General / Eclectic".to_string());
+    }
+    out
 }
