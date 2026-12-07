@@ -292,7 +292,8 @@ impl AppDatabase {
             "PRAGMA busy_timeout=5000;
              PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA cache_size=-2000;
+             PRAGMA cache_size=-1024;
+             PRAGMA journal_size_limit=1048576;
              PRAGMA temp_store=MEMORY;",
         )?;
 
@@ -1912,6 +1913,12 @@ impl AppDatabase {
         })
         .unwrap_or(0)
         .max(0) as usize
+    }
+
+    /// Checkpoint the WAL and ask SQLite to release unused page cache memory when idle.
+    pub fn checkpoint_wal(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
     }
 }
 

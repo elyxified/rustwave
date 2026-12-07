@@ -680,6 +680,61 @@ impl LastWaveApp {
                             self.prefs.lw_char_by_char_lyrics,
                             Message::ToggleCharByCharLyrics,
                         ),
+                        toggle_row(
+                            c,
+                            "Active character glow",
+                            "Highlights active karaoke words and sweeping characters with luminous accent glow.",
+                            self.prefs.lw_lyrics_glow,
+                            Message::ToggleLyricsGlow,
+                        ),
+                        toggle_row(
+                            c,
+                            "Show synced lyrics panel in Now Playing",
+                            "Displays borderless floating lyrics beside the artwork (toggle anytime from Now Playing -> ...).",
+                            self.prefs.lw_now_playing_lyrics_visible,
+                            Message::ToggleNowPlayingLyricsVisible,
+                        ),
+                        row![
+                            text("Lyrics sync offset")
+                                .size(12)
+                                .color(c.text_secondary)
+                                .width(Length::Fixed(165.0)),
+                            button(text("-0.2s").size(11))
+                                .padding([5, 10])
+                                .style(pill_button_style(c, false))
+                                .on_press(Message::AdjustLyricsOffsetMs(-200)),
+                            text(format!("{:+.1}s", self.prefs.lw_lyrics_offset_ms as f32 / 1000.0))
+                                .size(12)
+                                .color(c.text_primary),
+                            button(text("+0.2s").size(11))
+                                .padding([5, 10])
+                                .style(pill_button_style(c, false))
+                                .on_press(Message::AdjustLyricsOffsetMs(200)),
+                            button(text("Reset").size(11))
+                                .padding([5, 10])
+                                .style(pill_button_style(c, false))
+                                .on_press(Message::AdjustLyricsOffsetMs(-self.prefs.lw_lyrics_offset_ms)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        row![
+                            text("Lyrics text size")
+                                .size(12)
+                                .color(c.text_secondary)
+                                .width(Length::Fixed(165.0)),
+                            button(text(if self.prefs.lw_lyrics_font_scale < 0.92 {
+                                "Compact"
+                            } else if self.prefs.lw_lyrics_font_scale > 1.10 {
+                                "Large"
+                            } else {
+                                "Medium"
+                            }).size(11))
+                            .padding([5, 12])
+                            .style(pill_button_style(c, false))
+                            .on_press(Message::CycleLyricsTextSize),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
                     ]
                     .spacing(12)
                     .into(),
@@ -964,6 +1019,13 @@ impl LastWaveApp {
                     "Player Dock & Layout",
                     "Seekbar visuals, Now Playing layout, and UI scaling",
                     column![
+                        toggle_row(
+                            c,
+                            "UI & panel animations",
+                            "Smoothly animates panel drawers, queue highlights, and playback indicators.",
+                            self.prefs.lw_animations_enabled,
+                            Message::ToggleAnimationsEnabled,
+                        ),
                         toggle_row(
                             c,
                             "Wavy squiggly progress seekbar",

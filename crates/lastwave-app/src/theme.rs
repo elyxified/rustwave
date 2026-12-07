@@ -356,15 +356,11 @@ pub fn lyric_card_style(
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered);
-        let bg = if active {
-            Color {
-                a: if hovered { 0.20 } else { 0.14 },
-                ..c.accent
-            }
-        } else if hovered {
-            Color {
-                a: if is_glass(c) { 0.30 } else { 0.42 },
-                ..c.surface_overlay
+        let bg = if hovered {
+            if c.is_light {
+                Color { a: 0.06, ..Color::BLACK }
+            } else {
+                Color { a: 0.08, ..Color::WHITE }
             }
         } else {
             Color::TRANSPARENT
@@ -373,18 +369,40 @@ pub fn lyric_card_style(
             background: Some(Background::Color(bg)),
             text_color: if active { c.text_primary } else { c.text_secondary },
             border: Border {
-                color: if active {
-                    Color {
-                        a: 0.30,
-                        ..c.accent
-                    }
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: if active { 1.0 } else { 0.0 },
-                radius: 12.0.into(),
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 10.0.into(),
             },
             shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Spotify-inspired hero banner wash tinted smoothly by the album/playlist artwork color.
+pub fn spotify_hero_style(
+    c: UiColors,
+    tint: Color,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| {
+        let top = lerp_color(
+            c.surface_raised,
+            tint,
+            if c.is_light { 0.26 } else { 0.44 },
+        );
+        let mid = lerp_color(c.surface, tint, if c.is_light { 0.12 } else { 0.20 });
+        let grad = iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+            .add_stop(0.0, top)
+            .add_stop(0.68, mid)
+            .add_stop(1.0, c.surface);
+        container::Style {
+            background: Some(Background::from(grad)),
+            border: Border {
+                color: hairline_color(c, 0.22),
+                width: 1.0,
+                radius: 16.0.into(),
+            },
+            text_color: None,
+            shadow: soft_shadow(c, 6.0, 18.0, 0.22),
         }
     }
 }

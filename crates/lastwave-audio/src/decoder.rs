@@ -16,8 +16,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-const MAX_PCM_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PREFETCH_BYTES: usize = 6 * 1024 * 1024;
+const MAX_PCM_BYTES: usize = 1024 * 1024;
+const MAX_PREFETCH_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DecodedAudio {
@@ -68,7 +68,7 @@ impl StreamingPcm {
 
     pub fn new_empty(sample_rate: u32, channels: u16, bit_depth: u16, duration_ms: u64) -> Arc<Self> {
         let initial_cap =
-            (sample_rate.min(48_000) as usize).max(8_000) * (channels.max(1) as usize) * 8;
+            (sample_rate.min(48_000) as usize).max(8_000) * (channels.max(1) as usize) * 2;
         Arc::new(Self {
             inner: parking_lot::Mutex::new(StreamingPcmData {
                 samples: VecDeque::with_capacity(initial_cap),
@@ -353,11 +353,11 @@ where
     let ch_usize = channels.max(1) as usize;
     let time_base = codec_params.time_base;
     let bytes_per_frame = ch_usize * std::mem::size_of::<f32>();
-    let max_window_frames = (MAX_PCM_BYTES / bytes_per_frame).max(sample_rate.max(1) as usize * 8);
-    let keep_behind_frames = (max_window_frames / 4).min(sample_rate.max(1) as usize * 8);
+    let max_window_frames = (MAX_PCM_BYTES / bytes_per_frame).max(sample_rate.max(1) as usize * 3);
+    let keep_behind_frames = (max_window_frames / 4).min(sample_rate.max(1) as usize);
     let max_ahead_frames = max_window_frames
         .saturating_sub(keep_behind_frames)
-        .max(sample_rate.max(1) as usize * 4);
+        .max(sample_rate.max(1) as usize * 2);
     let min_trim_frames = (sample_rate.max(1) as usize / 2).max(4096);
 
     let mut decoder =
@@ -365,8 +365,8 @@ where
 
     let pcm = StreamingPcm::new_empty(sample_rate, channels, bit_depth, duration_ms);
     let mut ready_cb = Some(on_ready);
-    // Prebuffer ~1.0s of decoded PCM before starting CPAL output to prevent startup glitches.
-    let min_prebuffer_samples = (sample_rate as usize).max(8_000) * ch_usize;
+    // Prebuffer ~0.33s of decoded PCM (Spotifast-style fast start) before starting CPAL output.
+    let min_prebuffer_samples = ((sample_rate as usize / 3).max(4_096)) * ch_usize;
     let flush_threshold_samples = (sample_rate as usize / 12).max(4096) * ch_usize;
     let mut pending_samples: Vec<f32> = Vec::with_capacity(flush_threshold_samples * 2);
     let mut total_decoded_samples: usize = 0;
@@ -540,7 +540,7 @@ pub async fn stream_http_chunks(
 ) -> Result<()> {
     let client = lastwave_core::shared_http_client();
 
-    let chunk_size: u64 = 1024 * 1024;
+    let chunk_size: u64 = 384 * 1024;
     let mut offset: u64 = 0;
 
     let mut first_req = client.get(&url).header("Range", format!("bytes=0-{}", chunk_size - 1));

@@ -115,6 +115,8 @@ struct SharedAudioBuffer {
     volume: f32,
     speed: f32,
     bit_perfect: bool,
+    replay_gain_enabled: bool,
+    crossfade_ms: u32,
     is_playing: bool,
     vu_level: f32,
 }
@@ -361,6 +363,8 @@ impl AudioEngine {
             volume: 0.85,
             speed: 1.0,
             bit_perfect: false,
+            replay_gain_enabled: true,
+            crossfade_ms: 0,
             is_playing: false,
             vu_level: 0.0,
         }));
@@ -424,6 +428,43 @@ impl AudioEngine {
             trim_heap_after_drop();
         }
         released
+    }
+
+    /// Hibernates paused playback by cancelling active decoder/HTTP streams and freeing
+    /// buffered PCM + CPAL resources while keeping track metadata and playback position intact.
+    /// Returns the saved resume position in ms if an active audio buffer was released.
+    pub fn release_paused_buffers(&self) -> Option<u64> {
+        if self.playing_flag.load(Ordering::Relaxed) {
+            return None;
+        }
+        let pos_ms = self.position_ms_atomic.load(Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(cancel) = self.active_cancel.lock().take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(http_cancel) = self.active_http_cancel.lock().take() {
+            let _ = http_cancel.send(true);
+        }
+        let dropped = {
+            let mut sh = self.shared.lock();
+            sh.is_playing = false;
+            sh.vu_level = 0.0;
+            sh.audio.take()
+        };
+        let had_audio = dropped.is_some();
+        if let Some(pcm) = dropped {
+            pcm.wake_decoder();
+            drop(pcm);
+        }
+        let released_stream = self._stream_holder.lock().take().is_some();
+        self.snapshot.lock().position_ms = pos_ms;
+        self.snapshot.lock().is_playing = false;
+        self.snapshot.lock().is_loading = false;
+        if had_audio || released_stream {
+            self.meta_version.fetch_add(1, Ordering::Release);
+            trim_heap_after_drop();
+        }
+        had_audio.then_some(pos_ms)
     }
 
     #[inline]
@@ -796,6 +837,24 @@ impl AudioEngine {
             return 0;
         }
         snap.queue.truncate(keep);
+        if snap.shuffle_enabled {
+            self.shuffle.lock().rebuild(snap.queue.len(), snap.queue_index);
+        }
+        self.meta_version.fetch_add(1, Ordering::Release);
+        removed
+    }
+
+    /// Clears all tracks after `currentIndex` and returns them so the UI can offer Undo.
+    pub fn clear_upcoming_returning(&self) -> Vec<PlayableTrack> {
+        let mut snap = self.snapshot.lock();
+        if snap.queue.is_empty() {
+            return Vec::new();
+        }
+        let keep = (snap.queue_index + 1).min(snap.queue.len());
+        if keep >= snap.queue.len() {
+            return Vec::new();
+        }
+        let removed = snap.queue.split_off(keep);
         if snap.shuffle_enabled {
             self.shuffle.lock().rebuild(snap.queue.len(), snap.queue_index);
         }
@@ -1252,6 +1311,16 @@ impl AudioEngine {
         self.meta_version.fetch_add(1, Ordering::Release);
     }
 
+    /// Enables or disables ReplayGain loudness headroom scaling (`~ -2.1 dB`).
+    pub fn set_replay_gain(&self, enabled: bool) {
+        self.shared.lock().replay_gain_enabled = enabled;
+    }
+
+    /// Configures smooth track fade-in / fade-out duration in milliseconds (`0` = disabled).
+    pub fn set_crossfade_ms(&self, ms: u32) {
+        self.shared.lock().crossfade_ms = ms.min(12_000);
+    }
+
     pub fn set_eq(
         &self,
         enabled: bool,
@@ -1551,9 +1620,22 @@ impl AudioEngine {
 
                 if !sh.bit_perfect {
                     sh.eq_chain.process_interleaved(data);
-                    let vol = sh.volume;
+                    let mut gain = sh.volume;
+                    if sh.replay_gain_enabled {
+                        gain *= 0.78;
+                    }
+                    let cf_ms = sh.crossfade_ms as u64;
+                    if cf_ms > 0 && dur_ms > cf_ms.saturating_mul(2) {
+                        let fade_in = cf_ms.min(1_200);
+                        if pos_ms < fade_in {
+                            gain *= (pos_ms as f32 / fade_in as f32).clamp(0.05, 1.0);
+                        } else if dur_ms > pos_ms && (dur_ms - pos_ms) < cf_ms {
+                            let rem = dur_ms - pos_ms;
+                            gain *= (rem as f32 / cf_ms as f32).clamp(0.02, 1.0);
+                        }
+                    }
                     for s in data.iter_mut() {
-                        *s *= vol;
+                        *s *= gain;
                     }
                 }
 

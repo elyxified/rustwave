@@ -13,8 +13,8 @@ use lastwave_audio::{
     EQ_BAND_FREQS_HZ, EQ_MAX_GAIN_DB, EqualizerPresets, HeadphoneProfiles, eq_band_label,
 };
 use lastwave_core::{
-    AlbumStatRow, ArtistStatRow, LocalPlayEntry, NavDestination, NowPlayingStyle, PlayableTrack,
-    RepeatMode, SettingsSection, StatsTimeRange, ThemeVariant, TrackStatRow,
+    AlbumStatRow, ArtistStatRow, LocalPlayEntry, MiniPlayerStyle, NavDestination, NowPlayingStyle,
+    PlayableTrack, RepeatMode, SettingsSection, StatsTimeRange, ThemeVariant, TrackStatRow,
 };
 use lastwave_innertube::YouTubeMusicEntity;
 use lastwave_services::{
@@ -28,16 +28,32 @@ use crate::theme::{
     chip_button_style, dock_style, ghost_button_style, input_style, lerp_color, lyric_card_style,
     menu_style, modal_style, nav_button_style, on_accent, panel_style, pick_list_style,
     pill_button_style, primary_circle_button_style, resize_handle_style, scrollable_style,
-    shell_style, slider_style, topbar_style, track_row_button_style,
+    shell_style, slider_style, spotify_hero_style, topbar_style, track_row_button_style,
 };
 use crate::{
-    ArtistDiscographyTab, DetailView, LastWaveApp, Message, ResizeTarget, RightPanelKind,
-    RowTrackAction, SearchFilter, StatsSort, StatsTab, TrackQueue, format_ms,
+    ArtistDiscographyTab, DetailView, LastWaveApp, LibraryFolderFilter, Message, ResizeTarget,
+    RightPanelKind, RowTrackAction, SearchFilter, StatsSort, StatsTab, TrackQueue, format_ms,
+};
+
+const FONT_BOLD: Font = Font {
+    family: iced::font::Family::Name("Space Grotesk"),
+    weight: iced::font::Weight::Bold,
+    stretch: iced::font::Stretch::Normal,
+    style: iced::font::Style::Normal,
+};
+const FONT_MEDIUM: Font = Font {
+    family: iced::font::Family::Name("Space Grotesk"),
+    weight: iced::font::Weight::Medium,
+    stretch: iced::font::Stretch::Normal,
+    style: iced::font::Style::Normal,
 };
 
 const TRACK_ROW_HEIGHT: f32 = 58.0;
 const TRACK_ROW_SPACING: f32 = 6.0;
 const TRACK_ROW_PITCH: f32 = TRACK_ROW_HEIGHT + TRACK_ROW_SPACING;
+const TABLE_ROW_HEIGHT: f32 = 52.0;
+const TABLE_ROW_SPACING: f32 = 4.0;
+const TABLE_ROW_PITCH: f32 = TABLE_ROW_HEIGHT + TABLE_ROW_SPACING;
 const VIRTUAL_THRESHOLD: usize = 24;
 
 #[inline]
@@ -340,6 +356,89 @@ impl canvas::Program<Message> for LyricsFadeCanvas<'_> {
     }
 }
 
+struct FullBleedEdgeFadeCanvas {
+    bg: Color,
+    fade_right: bool,
+}
+
+impl canvas::Program<Message> for FullBleedEdgeFadeCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width.max(1.0);
+        let h = bounds.height.max(1.0);
+        let clear = Color {
+            a: 0.0,
+            ..self.bg
+        };
+        if self.fade_right {
+            // Smooth cover melt completing cleanly before the lyrics margin so text stays readable.
+            let horiz = gradient::Linear::new(Point::new(w * 0.18, 0.0), Point::new(w * 0.95, 0.0))
+                .add_stop(0.00, clear)
+                .add_stop(0.20, Color { a: 0.12, ..self.bg })
+                .add_stop(0.42, Color { a: 0.36, ..self.bg })
+                .add_stop(0.64, Color { a: 0.68, ..self.bg })
+                .add_stop(0.84, Color { a: 0.92, ..self.bg })
+                .add_stop(1.00, Color { a: 1.00, ..self.bg });
+            frame.fill_rectangle(Point::ORIGIN, bounds.size(), canvas::Fill::from(horiz));
+            let cap = Path::rectangle(Point::new(w * 0.94, 0.0), iced::Size::new(w * 0.08, h));
+            frame.fill(&cap, Color { a: 1.0, ..self.bg });
+        }
+        let bottom = gradient::Linear::new(Point::new(0.0, h * 0.50), Point::new(0.0, h))
+            .add_stop(0.00, clear)
+            .add_stop(0.52, Color { a: 0.42, ..self.bg })
+            .add_stop(0.82, Color { a: 0.78, ..self.bg })
+            .add_stop(1.00, Color { a: 0.95, ..self.bg });
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), canvas::Fill::from(bottom));
+        vec![frame.into_geometry()]
+    }
+}
+
+struct PlayingBarsCanvas {
+    phase: f32,
+    vu_level: f32,
+    color: Color,
+}
+
+impl canvas::Program<Message> for PlayingBarsCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let bars = 4usize;
+        let gap = 2.0;
+        let bar_w = ((bounds.width - gap * (bars as f32 - 1.0)) / bars as f32).max(2.0);
+        let max_h = bounds.height.max(6.0);
+        let energy = (self.vu_level * 2.2).clamp(0.45, 1.0);
+        for i in 0..bars {
+            let fi = i as f32;
+            let wave = ((self.phase * (1.7 + fi * 0.42) + fi * 1.15).sin() * 0.5 + 0.5)
+                .max(0.22);
+            let h = (wave * energy * max_h).max(3.0);
+            let x = fi * (bar_w + gap);
+            let y = max_h - h;
+            let p = Path::rounded_rectangle(Point::new(x, y), iced::Size::new(bar_w, h), 1.5.into());
+            frame.fill(&p, self.color);
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
 struct EqCurveCanvas<'a> {
     gains: [f32; 10],
     enabled: bool,
@@ -401,13 +500,18 @@ impl LastWaveApp {
     pub(crate) fn view(&self) -> Element<'_, Message> {
         let c = self.colors();
         let is_glass = c.vibe == lastwave_core::UiVibe::Glass;
+        let is_full_bleed_np = self.nav == NavDestination::NowPlaying
+            && matches!(self.detail, DetailView::None)
+            && self.prefs.lw_now_playing_style == NowPlayingStyle::FullBleed;
+        let immersive_fs = self.window_fullscreen
+            && self.nav == NavDestination::NowPlaying
+            && matches!(self.detail, DetailView::None);
 
-        let top_bar = self.view_top_bar(c);
         let rail = self.view_rail(c);
         let main_content = self.view_main_content(c);
 
-        let mut center_row = row![].spacing(if is_glass { 4.0 } else { 0.0 });
-        if self.rail_expanded {
+        let mut center_row = row![].spacing(if is_glass && !immersive_fs { 4.0 } else { 0.0 });
+        if self.rail_expanded && !immersive_fs {
             center_row = center_row.push(rail);
             let resizing_rail = self.resizing == Some(ResizeTarget::LeftRail);
             let rail_handle = mouse_area(
@@ -424,15 +528,15 @@ impl LastWaveApp {
         let main_pane = container(main_content)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(20);
-        let main_pane = if is_glass {
+            .padding(if is_full_bleed_np { 0 } else { 20 });
+        let main_pane = if is_glass && !immersive_fs {
             main_pane.style(panel_style(c, c.surface, 14.0))
         } else {
             main_pane.style(move |_| box_style(Color::TRANSPARENT, Color::TRANSPARENT, 0.0))
         };
         center_row = center_row.push(main_pane);
 
-        if self.right_panel != RightPanelKind::None {
+        if let Some((panel_kind, anim_factor)) = self.visible_right_panel_state() {
             let resizing_right = self.resizing == Some(ResizeTarget::RightPanel);
             let right_handle = mouse_area(
                 container(Space::new(Length::Fill, Length::Fill))
@@ -443,7 +547,9 @@ impl LastWaveApp {
             .on_press(Message::StartResize(ResizeTarget::RightPanel))
             .interaction(iced::mouse::Interaction::ResizingHorizontally);
             center_row = center_row.push(right_handle);
-            let panel: Element<'_, Message> = match self.right_panel {
+            let target_w = self.prefs.lw_right_panel_width.clamp(280.0, 620.0);
+            let shown_w = (target_w * anim_factor).max(1.0);
+            let panel: Element<'_, Message> = match panel_kind {
                 RightPanelKind::Equalizer => self.view_eq_panel(c),
                 RightPanelKind::Queue => self.view_queue_panel(c),
                 RightPanelKind::Lyrics => self.view_lyrics_panel(c),
@@ -451,30 +557,37 @@ impl LastWaveApp {
                 RightPanelKind::Canvas => self.view_canvas_panel(c),
                 RightPanelKind::None => Space::new(0, 0).into(),
             };
-            center_row = center_row.push(panel);
+            center_row = center_row.push(
+                container(panel)
+                    .width(Length::Fixed(shown_w))
+                    .height(Length::Fill)
+                    .clip(true),
+            );
         }
 
+        let is_card_dock = self.prefs.lw_mini_style == MiniPlayerStyle::Card;
         let dock = container(self.view_player_dock(c))
             .padding(Padding {
                 top: 0.0,
-                right: if is_glass { 0.0 } else { 8.0 },
-                bottom: if is_glass { 0.0 } else { 8.0 },
-                left: if is_glass { 0.0 } else { 8.0 },
+                right: if is_card_dock { 16.0 } else if is_glass { 0.0 } else { 8.0 },
+                bottom: if is_card_dock { 12.0 } else if is_glass { 0.0 } else { 8.0 },
+                left: if is_card_dock { 16.0 } else if is_glass { 0.0 } else { 8.0 },
             });
 
-        let base = column![
-            top_bar,
-            container(center_row).height(Length::Fill),
-            dock,
-        ]
-        .spacing(if is_glass { 8.0 } else { 4.0 })
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let mut base = Column::new()
+            .spacing(if is_glass && !immersive_fs { 8.0 } else if immersive_fs { 0.0 } else { 4.0 })
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if !immersive_fs {
+            base = base.push(self.view_top_bar(c));
+        }
+        base = base.push(container(center_row).height(Length::Fill));
+        base = base.push(dock);
 
         let root = container(base)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(if is_glass { 8 } else { 0 })
+            .padding(if is_glass && !immersive_fs { 8 } else { 0 })
             .style(shell_style(c));
 
         let mut layers: Vec<Element<'_, Message>> = vec![root.into()];
@@ -777,9 +890,9 @@ impl LastWaveApp {
     }
 
     fn view_rail(&self, c: UiColors) -> Element<'_, Message> {
-        let rail_w = self.prefs.lw_rail_width.clamp(160.0, 340.0);
+        let rail_w = self.prefs.lw_rail_width.clamp(180.0, 340.0);
         let is_glass = c.vibe == lastwave_core::UiVibe::Glass;
-        let mut col = Column::new().spacing(3).width(Length::Fill);
+        let mut col = Column::new().spacing(2).width(Length::Fill);
 
         let nav_row_btn = |dest: NavDestination, label: String, active: bool, icon_color: Color, icon_kind: IconKind| -> Element<'_, Message> {
             let indicator = container(Space::new(3, 14))
@@ -792,26 +905,29 @@ impl LastWaveApp {
                 row![
                     indicator,
                     ui_icon(icon_kind, 15.0, icon_color),
-                    text(label).size(13).color(nav_fg(c, active)),
+                    text(label)
+                        .size(13)
+                        .font(if active { FONT_MEDIUM } else { Font::with_name("Space Grotesk") })
+                        .color(nav_fg(c, active)),
                 ]
                 .spacing(9)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([8, 10])
+            .padding([7, 10])
             .on_press(Message::Navigate(dest))
             .style(nav_button_style(c, active))
             .into()
         };
 
         let sections: &[(&str, &[NavDestination])] = &[
-            ("LISTEN", &NavDestination::RAIL_LISTEN),
-            ("COLLECTIONS", &NavDestination::RAIL_COLLECTION),
-            ("OFFLINE", &NavDestination::RAIL_OFFLINE),
+            ("DISCOVER", &NavDestination::RAIL_LISTEN),
+            ("YOUR LIBRARY", &NavDestination::RAIL_COLLECTION),
         ];
         for (title, items) in sections {
             col = col.push(
-                container(text(*title).size(10).color(c.text_tertiary)).padding([10, 12]),
+                container(text(*title).size(10).font(FONT_BOLD).color(c.text_tertiary))
+                    .padding([8, 12]),
             );
             for &dest in *items {
                 let active = self.nav == dest && matches!(self.detail, DetailView::None);
@@ -836,10 +952,94 @@ impl LastWaveApp {
                     nav_dest_icon(dest, has_liked),
                 ));
             }
+            if *title == "YOUR LIBRARY" {
+                let lib_active = self.nav == NavDestination::Library && matches!(self.detail, DetailView::None);
+                let dl_count = self.downloaded_tracks.len();
+                let lib_label = if dl_count > 0 {
+                    format!("Library ({dl_count} offline)")
+                } else {
+                    "Library".to_string()
+                };
+                col = col.push(nav_row_btn(
+                    NavDestination::Library,
+                    lib_label,
+                    lib_active,
+                    if lib_active { c.accent } else { nav_fg(c, lib_active) },
+                    IconKind::Folder,
+                ));
+            }
         }
-        col = col.push(vertical_space());
+
+        // Scrollable imported & saved playlists directly accessible in sidebar like Spotify.
+        let mut pl_col = Column::new().spacing(3).width(Length::Fill);
+        if !self.playlists.is_empty() {
+            pl_col = pl_col.push(
+                container(
+                    row![
+                        text("PLAYLISTS").size(10).font(FONT_BOLD).color(c.text_tertiary),
+                        horizontal_space(),
+                        text(format!("{}", self.playlists.len()))
+                            .size(10)
+                            .color(c.text_tertiary),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 12]),
+            );
+            for pl in &self.playlists {
+                let active = matches!(self.detail, DetailView::SavedPlaylist(pid) if pid == pl.id);
+                let thumb_url = pl
+                    .tracks
+                    .iter()
+                    .map(|t| t.artwork_url.as_str())
+                    .find(|u| !u.is_empty())
+                    .unwrap_or("");
+                let row_btn = button(
+                    row![
+                        self.artwork_widget(c, thumb_url, 34.0),
+                        column![
+                            uni_text(&pl.title)
+                                .size(12)
+                                .font(if active { FONT_MEDIUM } else { Font::with_name("Space Grotesk") })
+                                .color(if active { c.accent } else { c.text_primary })
+                                .wrapping(Wrapping::None),
+                            uni_text(format!("Playlist · {} tracks", pl.tracks.len()))
+                                .size(10)
+                                .color(c.text_secondary)
+                                .wrapping(Wrapping::None),
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill)
+                        .clip(true),
+                    ]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([5, 8])
+                .on_press(Message::OpenSavedPlaylist(pl.id))
+                .style(nav_button_style(c, active));
+                pl_col = pl_col.push(row_btn);
+            }
+        } else {
+            pl_col = pl_col.push(
+                container(
+                    text("Import a playlist to pin it here")
+                        .size(11)
+                        .color(c.text_tertiary),
+                )
+                .padding([10, 12]),
+            );
+        }
+
         col = col.push(
-            container(text("SYSTEM").size(10).color(c.text_tertiary)).padding([8, 12]),
+            scrollable(pl_col)
+                .height(Length::Fill)
+                .style(scrollable_style(c)),
+        );
+        col = col.push(
+            container(text("SYSTEM").size(10).font(FONT_BOLD).color(c.text_tertiary))
+                .padding([6, 12]),
         );
         for &dest in &NavDestination::RAIL_SYSTEM {
             let active = self.nav == dest && matches!(self.detail, DetailView::None);
@@ -905,9 +1105,18 @@ impl LastWaveApp {
         col.into()
     }
 
+    fn resolved_artwork_handle(&self, url: &str, size: f32) -> Option<&iced_image::Handle> {
+        if size >= 140.0 {
+            if let Some((_, handle)) = self.hero_artwork.as_ref().filter(|(u, _)| u == url) {
+                return Some(handle);
+            }
+        }
+        self.artwork_cache.get(url)
+    }
+
     fn artwork_widget(&self, c: UiColors, url: &str, size: f32) -> Element<'_, Message> {
         let radius = if size >= 80.0 { 10.0 } else { 7.0 };
-        if let Some(handle) = self.artwork_cache.get(url) {
+        if let Some(handle) = self.resolved_artwork_handle(url, size) {
             container(
                 iced_image(handle.clone())
                     .width(Length::Fixed(size))
@@ -953,6 +1162,21 @@ impl LastWaveApp {
         };
 
         let title_color = if is_current { c.accent } else { c.text_primary };
+        let playing_bars: Element<'a, Message> = if is_current
+            && self.snap.is_playing
+            && self.prefs.lw_animations_enabled
+        {
+            Canvas::new(PlayingBarsCanvas {
+                phase: self.anim_phase,
+                vu_level: self.snap.vu_level,
+                color: c.accent,
+            })
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(14.0))
+            .into()
+        } else {
+            Space::with_width(0).into()
+        };
         let play_btn = button(
             row![
                 art,
@@ -973,6 +1197,7 @@ impl LastWaveApp {
                 .spacing(2)
                 .width(Length::Fill)
                 .clip(true),
+                playing_bars,
                 text(dur).size(12).color(c.text_tertiary),
             ]
             .spacing(12)
@@ -1080,6 +1305,380 @@ impl LastWaveApp {
             .height(Length::Fill)
             .style(scrollable_style(c))
             .into()
+    }
+
+    fn view_collection_mosaic<'a>(
+        &'a self,
+        c: UiColors,
+        cover_url: &str,
+        tracks: &[PlayableTrack],
+        size: f32,
+    ) -> Element<'a, Message> {
+        let trimmed = cover_url.trim();
+        if !trimmed.is_empty() && self.resolved_artwork_handle(trimmed, size).is_some() {
+            return self.artwork_widget(c, trimmed, size);
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(4);
+        for t in tracks {
+            let u = t.artwork_url.trim();
+            if !u.is_empty() && !unique.contains(&u) {
+                unique.push(u);
+                if unique.len() == 4 {
+                    break;
+                }
+            }
+        }
+        if unique.len() == 4 {
+            let half = size * 0.5;
+            return container(
+                column![
+                    row![
+                        self.artwork_widget(c, unique[0], half),
+                        self.artwork_widget(c, unique[1], half),
+                    ]
+                    .spacing(0),
+                    row![
+                        self.artwork_widget(c, unique[2], half),
+                        self.artwork_widget(c, unique[3], half),
+                    ]
+                    .spacing(0),
+                ]
+                .spacing(0),
+            )
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .clip(true)
+            .style(art_frame_style(c, 12.0))
+            .into();
+        }
+        let single = if !trimmed.is_empty() {
+            trimmed
+        } else {
+            unique.first().copied().unwrap_or("")
+        };
+        self.artwork_widget(c, single, size)
+    }
+
+    fn collection_tint(&self, c: UiColors, cover_url: &str, tracks: &[PlayableTrack]) -> Color {
+        let primary = cover_url.trim();
+        if !primary.is_empty() {
+            return self.tint_for_url(c, primary);
+        }
+        for t in tracks.iter().take(6) {
+            let u = t.artwork_url.trim();
+            if !u.is_empty() {
+                if let Some(&col) = self.artwork_tints.get(u) {
+                    return col;
+                }
+            }
+        }
+        c.accent
+    }
+
+    fn view_spotify_track_row<'a>(
+        &'a self,
+        c: UiColors,
+        track: &'a PlayableTrack,
+        queue: &TrackQueue,
+        idx: usize,
+        fallback_album: &'a str,
+    ) -> Element<'a, Message> {
+        let is_current = self
+            .snap
+            .current
+            .as_ref()
+            .map(|cur| cur.queue_key() == track.queue_key())
+            .unwrap_or(false);
+
+        let index_cell: Element<'a, Message> = if is_current
+            && self.snap.is_playing
+            && self.prefs.lw_animations_enabled
+        {
+            container(
+                Canvas::new(PlayingBarsCanvas {
+                    phase: self.anim_phase,
+                    vu_level: self.snap.vu_level,
+                    color: c.accent,
+                })
+                .width(Length::Fixed(16.0))
+                .height(Length::Fixed(13.0)),
+            )
+            .width(Length::Fixed(28.0))
+            .align_x(Alignment::Center)
+            .into()
+        } else {
+            container(
+                text(format!("{}", idx + 1))
+                    .size(12)
+                    .font(if is_current { FONT_BOLD } else { Font::with_name("Space Grotesk") })
+                    .color(if is_current { c.accent } else { c.text_tertiary }),
+            )
+            .width(Length::Fixed(28.0))
+            .align_x(Alignment::Center)
+            .into()
+        };
+
+        let art = self.artwork_widget(c, &track.artwork_url, 38.0);
+        let dur = if track.duration_ms > 0 {
+            format_ms(track.duration_ms)
+        } else {
+            "—".to_string()
+        };
+        let album_label = if track.album.is_empty() {
+            fallback_album
+        } else {
+            track.album.as_str()
+        };
+        let title_col = column![
+            uni_text(&track.title)
+                .size(13)
+                .font(if is_current { FONT_BOLD } else { FONT_MEDIUM })
+                .color(if is_current { c.accent } else { c.text_primary })
+                .wrapping(Wrapping::None),
+            uni_text(&track.artist)
+                .size(11)
+                .color(c.text_secondary)
+                .wrapping(Wrapping::None),
+        ]
+        .spacing(1)
+        .width(Length::FillPortion(5))
+        .clip(true);
+
+        let album_col = container(
+            uni_text(album_label)
+                .size(12)
+                .color(c.text_secondary)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::FillPortion(3))
+        .clip(true);
+
+        let play_btn = button(
+            row![
+                index_cell,
+                art,
+                title_col,
+                album_col,
+                text(dur).size(12).color(c.text_tertiary),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([6, 10])
+        .on_press(Message::PlayTrack(Arc::clone(queue), idx))
+        .style(track_row_button_style(c, is_current));
+
+        let liked = self.is_liked(track);
+        let like_btn = button(ui_icon(
+            if liked {
+                IconKind::HeartFilled
+            } else {
+                IconKind::HeartOutline
+            },
+            14.0,
+            if liked { c.accent } else { c.text_tertiary },
+        ))
+        .padding([6, 7])
+        .on_press(Message::QueueRowAction(RowTrackAction::Like, Arc::clone(queue), idx))
+        .style(ghost_button_style(c, liked));
+
+        let menu_btn = button(ui_icon(IconKind::MoreDots, 14.0, c.text_secondary))
+            .padding([6, 7])
+            .on_press(Message::OpenTrackMenu(Arc::clone(queue), idx))
+            .style(ghost_button_style(c, false));
+
+        let row_el = row![play_btn, like_btn, menu_btn]
+            .spacing(2)
+            .align_y(Alignment::Center);
+
+        container(
+            mouse_area(row_el)
+                .on_right_press(Message::OpenTrackMenu(Arc::clone(queue), idx)),
+        )
+        .height(Length::Fixed(TABLE_ROW_HEIGHT))
+        .width(Length::Fill)
+        .clip(true)
+        .into()
+    }
+
+    fn view_spotify_table<'a>(
+        &'a self,
+        c: UiColors,
+        queue: &'a TrackQueue,
+        fallback_album: &'a str,
+    ) -> Element<'a, Message> {
+        let header = column![
+            row![
+                container(text("#").size(11).font(FONT_MEDIUM).color(c.text_tertiary))
+                    .width(Length::Fixed(28.0))
+                    .align_x(Alignment::Center),
+                Space::with_width(38.0),
+                container(text("Title").size(11).font(FONT_MEDIUM).color(c.text_tertiary))
+                    .width(Length::FillPortion(5)),
+                container(text("Album").size(11).font(FONT_MEDIUM).color(c.text_tertiary))
+                    .width(Length::FillPortion(3)),
+                text("Duration").size(11).font(FONT_MEDIUM).color(c.text_tertiary),
+                Space::with_width(60.0),
+            ]
+            .spacing(12)
+            .padding([4, 10])
+            .align_y(Alignment::Center),
+            container(Space::with_height(1))
+                .width(Length::Fill)
+                .style(move |_| box_style(
+                    Color { a: 0.24, ..c.outline_soft },
+                    Color::TRANSPARENT,
+                    0.0,
+                )),
+        ]
+        .spacing(4);
+
+        let len = queue.len();
+        let list_body: Element<'a, Message> = if len == 0 {
+            container(text("No tracks in this collection yet.").size(13).color(c.text_tertiary))
+                .padding([28, 12])
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into()
+        } else if len <= VIRTUAL_THRESHOLD {
+            let mut rows = Column::new().spacing(TABLE_ROW_SPACING);
+            for (idx, t) in queue.iter().enumerate() {
+                rows = rows.push(self.view_spotify_track_row(c, t, queue, idx, fallback_album));
+            }
+            rows.into()
+        } else {
+            let view_h = if self.track_view_h > 80.0 {
+                self.track_view_h
+            } else {
+                (self.window_size.height - 260.0).max(320.0)
+            };
+            let scroll_y = self.track_scroll_y.max(0.0);
+            let first = ((scroll_y / TABLE_ROW_PITCH).floor() as isize - 6).max(0) as usize;
+            let first = first.min(len.saturating_sub(1));
+            let visible_count = (view_h / TABLE_ROW_PITCH).ceil() as usize + 14;
+            let end = (first + visible_count).min(len);
+            let top_pad = (first as f32) * TABLE_ROW_PITCH;
+            let bottom_pad = ((len - end) as f32) * TABLE_ROW_PITCH;
+
+            let mut visible_rows = Column::new().spacing(TABLE_ROW_SPACING);
+            for idx in first..end {
+                visible_rows = visible_rows.push(self.view_spotify_track_row(
+                    c,
+                    &queue[idx],
+                    queue,
+                    idx,
+                    fallback_album,
+                ));
+            }
+            let mut wrapper = Column::new().spacing(0);
+            if top_pad > 0.0 {
+                wrapper = wrapper.push(Space::with_height(top_pad));
+            }
+            wrapper = wrapper.push(visible_rows);
+            if bottom_pad > 0.0 {
+                wrapper = wrapper.push(Space::with_height(bottom_pad));
+            }
+            wrapper.into()
+        };
+
+        column![
+            header,
+            scrollable(list_body)
+                .id(self.track_scroll_id.clone())
+                .on_scroll(Message::TrackListScrolled)
+                .height(Length::Fill)
+                .style(scrollable_style(c)),
+        ]
+        .spacing(6)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_spotify_collection_hero<'a>(
+        &'a self,
+        c: UiColors,
+        badge: &'a str,
+        title: &'a str,
+        meta_line: String,
+        cover_url: &str,
+        tracks: &[PlayableTrack],
+        queue: &'a TrackQueue,
+        extra_action: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let tint = self.collection_tint(c, cover_url, tracks);
+        let art = self.view_collection_mosaic(c, cover_url, tracks, 168.0);
+
+        let play_circle = button(ui_icon(IconKind::Play, 20.0, on_accent(c)))
+            .width(Length::Fixed(46.0))
+            .height(Length::Fixed(46.0))
+            .on_press_maybe((!queue.is_empty()).then(|| Message::PlayTrack(Arc::clone(queue), 0)))
+            .style(primary_circle_button_style(c));
+
+        let shuffle_btn = button(icon_label(
+            IconKind::Shuffle,
+            "Shuffle",
+            14.0,
+            12.0,
+            c.text_primary,
+        ))
+        .padding([8, 14])
+        .on_press_maybe((!queue.is_empty()).then(|| Message::ShufflePlayQueue(Arc::clone(queue))))
+        .style(pill_button_style(c, false));
+
+        let queue_all_btn = button(icon_label(
+            IconKind::QueueList,
+            "Add to queue",
+            14.0,
+            12.0,
+            c.text_primary,
+        ))
+        .padding([8, 14])
+        .on_press_maybe((!queue.is_empty()).then(|| Message::QueueAllTracks(Arc::clone(queue))))
+        .style(pill_button_style(c, false));
+
+        let mut actions = row![play_circle, shuffle_btn, queue_all_btn]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        if let Some(extra) = extra_action {
+            actions = actions.push(extra);
+        }
+
+        let hero_card = container(
+            column![
+                row![back_pill_btn(c, Message::BackFromDetail), horizontal_space()]
+                    .align_y(Alignment::Center),
+                row![
+                    art,
+                    column![
+                        text(badge)
+                            .size(11)
+                            .font(FONT_BOLD)
+                            .color(c.text_secondary),
+                        uni_text(title)
+                            .size(34)
+                            .line_height(1.08)
+                            .font(FONT_BOLD)
+                            .color(c.text_primary),
+                        uni_text(meta_line)
+                            .size(13)
+                            .font(FONT_MEDIUM)
+                            .color(c.text_secondary),
+                    ]
+                    .spacing(6)
+                    .width(Length::Fill),
+                ]
+                .spacing(20)
+                .align_y(Alignment::End),
+                actions,
+            ]
+            .spacing(14),
+        )
+        .padding([18, 22])
+        .width(Length::Fill)
+        .style(spotify_hero_style(c, tint));
+
+        hero_card.into()
     }
 
     fn view_entity_card<'a>(&'a self, c: UiColors, e: &'a YouTubeMusicEntity) -> Element<'a, Message> {
@@ -1310,32 +1909,39 @@ impl LastWaveApp {
         c: UiColors,
         album: &'a lastwave_innertube::YouTubeAlbumResult,
     ) -> Element<'a, Message> {
-        let header = column![
-            back_pill_btn(c, Message::BackFromDetail),
-            row![
-                self.artwork_widget(c, &album.artwork_url, 120.0),
-                column![
-                    uni_text(&album.title).size(22).color(c.text_primary),
-                    uni_text(&album.artist).size(14).color(c.text_secondary),
-                    text(format!("{} tracks", album.tracks.len()))
-                        .size(12)
-                        .color(c.text_tertiary),
-                ]
-                .spacing(6),
-            ]
-            .spacing(16)
-            .align_y(Alignment::Center),
+        let total_dur = format_collection_duration(&self.detail_queue);
+        let meta = if total_dur.is_empty() {
+            format!("{} · {} songs", album.artist, self.detail_queue.len())
+        } else {
+            format!(
+                "{} · {} songs, {}",
+                album.artist,
+                self.detail_queue.len(),
+                total_dur
+            )
+        };
+        let hero = self.view_spotify_collection_hero(
+            c,
+            "ALBUM",
+            &album.title,
+            meta,
+            &album.artwork_url,
+            &self.detail_queue,
+            &self.detail_queue,
+            None,
+        );
+        column![
+            hero,
+            self.view_spotify_table(c, &self.detail_queue, &album.title),
         ]
-        .spacing(12);
-        column![header, self.view_track_list_scrollable(c, &self.detail_queue)]
-            .spacing(14)
-            .height(Length::Fill)
-            .into()
+        .spacing(12)
+        .height(Length::Fill)
+        .into()
     }
 
     fn circular_artwork_widget(&self, c: UiColors, url: &str, size: f32) -> Element<'_, Message> {
         let radius = size * 0.5;
-        if let Some(handle) = self.artwork_cache.get(url) {
+        if let Some(handle) = self.resolved_artwork_handle(url, size) {
             container(
                 iced_image(handle.clone())
                     .content_fit(iced::ContentFit::Cover)
@@ -2137,38 +2743,34 @@ impl LastWaveApp {
         c: UiColors,
         pl: &'a lastwave_innertube::YouTubePlaylistResult,
     ) -> Element<'a, Message> {
-        let play_all: Element<'a, Message> = if !self.detail_queue.is_empty() {
-            button(icon_label(IconKind::Play, "Play All", 14.0, 13.0, pill_fg(c, true)))
-                .padding([9, 16])
-                .style(pill_button_style(c, true))
-                .on_press(Message::PlayTrack(Arc::clone(&self.detail_queue), 0))
-                .into()
+        let total_dur = format_collection_duration(&self.detail_queue);
+        let owner = if pl.author.trim().is_empty() {
+            "Playlist"
         } else {
-            Space::new(0, 0).into()
+            pl.author.as_str()
         };
-        let header = column![
-            back_pill_btn(c, Message::BackFromDetail),
-            row![
-                self.artwork_widget(c, &pl.artwork_url, 112.0),
-                column![
-                    uni_text(&pl.title).size(22).color(c.text_primary),
-                    uni_text(&pl.author).size(14).color(c.text_secondary),
-                    text(format!("{} tracks", pl.tracks.len()))
-                        .size(12)
-                        .color(c.text_tertiary),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                play_all,
-            ]
-            .spacing(16)
-            .align_y(Alignment::Center),
+        let meta = if total_dur.is_empty() {
+            format!("{owner} · {} songs", self.detail_queue.len())
+        } else {
+            format!("{owner} · {} songs, {total_dur}", self.detail_queue.len())
+        };
+        let hero = self.view_spotify_collection_hero(
+            c,
+            "PUBLIC PLAYLIST",
+            &pl.title,
+            meta,
+            &pl.artwork_url,
+            &self.detail_queue,
+            &self.detail_queue,
+            None,
+        );
+        column![
+            hero,
+            self.view_spotify_table(c, &self.detail_queue, ""),
         ]
-        .spacing(12);
-        column![header, self.view_track_list_scrollable(c, &self.detail_queue)]
-            .spacing(14)
-            .height(Length::Fill)
-            .into()
+        .spacing(12)
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_saved_playlist_detail(&self, c: UiColors, id: i64) -> Element<'_, Message> {
@@ -2181,32 +2783,29 @@ impl LastWaveApp {
             .saved_playlist_queues
             .get(&id)
             .unwrap_or(&self.detail_queue);
-        let play_all: Element<'_, Message> = if !queue.is_empty() {
-            button(icon_label(IconKind::Play, "Play All", 14.0, 13.0, pill_fg(c, true)))
-                .padding([9, 16])
-                .style(pill_button_style(c, true))
-                .on_press(Message::PlayTrack(Arc::clone(queue), 0))
-                .into()
+        let total_dur = format_collection_duration(queue);
+        let meta = if total_dur.is_empty() {
+            format!("{} · {} songs", pl.subtitle, queue.len())
         } else {
-            Space::new(0, 0).into()
+            format!("{} · {} songs, {total_dur}", pl.subtitle, queue.len())
         };
-        let header = row![
-            back_pill_btn(c, Message::BackFromDetail),
-            column![
-                uni_text(&pl.title).size(22).color(c.text_primary),
-                uni_text(format!("{} · {} tracks", pl.subtitle, pl.tracks.len()))
-                    .size(12)
-                    .color(c.text_secondary),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            play_all,
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center);
-
-        column![header, self.view_track_list_scrollable(c, queue)]
-            .spacing(14)
+        let delete_btn: Element<'_, Message> = button(text("Delete").size(12).color(c.text_secondary))
+            .padding([8, 12])
+            .on_press(Message::DeletePlaylist(pl.id))
+            .style(pill_button_style(c, false))
+            .into();
+        let hero = self.view_spotify_collection_hero(
+            c,
+            "PUBLIC PLAYLIST",
+            &pl.title,
+            meta,
+            "",
+            queue,
+            queue,
+            Some(delete_btn),
+        );
+        column![hero, self.view_spotify_table(c, queue, "")]
+            .spacing(12)
             .height(Length::Fill)
             .into()
     }
@@ -4382,12 +4981,22 @@ impl LastWaveApp {
             .spacing(10),
         );
         for pl in &self.playlists {
+            let thumb = pl
+                .tracks
+                .iter()
+                .map(|t| t.artwork_url.as_str())
+                .find(|u| !u.is_empty())
+                .unwrap_or("");
             col = col.push(
                 row![
                     button(
                         row![
+                            self.artwork_widget(c, thumb, 44.0),
                             column![
-                                uni_text(&pl.title).size(15).color(c.text_primary),
+                                uni_text(&pl.title)
+                                    .size(15)
+                                    .font(FONT_MEDIUM)
+                                    .color(c.text_primary),
                                 uni_text(format!("{} · {} tracks", pl.subtitle, pl.tracks.len()))
                                     .size(12)
                                     .color(c.text_secondary),
@@ -4401,10 +5010,11 @@ impl LastWaveApp {
                             .spacing(4)
                             .align_y(Alignment::Center),
                         ]
+                        .spacing(12)
                         .align_y(Alignment::Center),
                     )
                     .width(Length::Fill)
-                    .padding(12)
+                    .padding(10)
                     .on_press(Message::OpenSavedPlaylist(pl.id))
                     .style(card_button_style(c)),
                     button(text("Delete").size(12))
@@ -4427,45 +5037,251 @@ impl LastWaveApp {
         let mut col = Column::new().spacing(14);
         col = col.push(
             row![
-                text("Local Library & Downloads").size(26).color(c.text_primary),
+                column![
+                    text("Library").size(28).font(FONT_BOLD).color(c.text_primary),
+                    text("Downloaded playlists, saved collections & local music folders")
+                        .size(12)
+                        .color(c.text_secondary),
+                ]
+                .spacing(2),
                 horizontal_space(),
-                button(text("Rescan Folders").size(12))
-                    .padding([8, 14])
-                    .on_press(Message::ScanLocalLibrary)
-                    .style(pill_button_style(c, false)),
+                button(icon_label(
+                    IconKind::Refresh,
+                    "Rescan Folders",
+                    13.0,
+                    12.0,
+                    c.text_primary,
+                ))
+                .padding([8, 14])
+                .on_press(Message::ScanLocalLibrary)
+                .style(pill_button_style(c, false)),
             ]
             .align_y(Alignment::Center),
         );
 
+        let folder_card = |filter: LibraryFolderFilter,
+                           title: &'static str,
+                           sub: String,
+                           icon: IconKind|
+         -> Element<'_, Message> {
+            let active = self.library_filter == filter;
+            button(
+                row![
+                    container(ui_icon(icon, 18.0, if active { c.accent } else { c.text_secondary }))
+                        .width(Length::Fixed(38.0))
+                        .height(Length::Fixed(38.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_| box_style(
+                            if active {
+                                Color { a: 0.16, ..c.accent }
+                            } else {
+                                c.surface_overlay
+                            },
+                            Color::TRANSPARENT,
+                            10.0,
+                        )),
+                    column![
+                        text(title)
+                            .size(13)
+                            .font(FONT_MEDIUM)
+                            .color(if active { c.accent } else { c.text_primary }),
+                        text(sub).size(11).color(c.text_secondary),
+                    ]
+                    .spacing(2),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::FillPortion(1))
+            .padding(12)
+            .on_press(Message::SelectLibraryFilter(filter))
+            .style(nav_button_style(c, active))
+            .into()
+        };
+
         col = col.push(
             row![
-                text_input("Add local music folder path (e.g. /home/user/Music)...", &self.local_folder_input)
+                folder_card(
+                    LibraryFolderFilter::All,
+                    "All Library",
+                    format!(
+                        "{} downloads · {} playlists",
+                        self.downloaded_tracks.len(),
+                        self.playlists.len()
+                    ),
+                    IconKind::Disc,
+                ),
+                folder_card(
+                    LibraryFolderFilter::Downloaded,
+                    "Downloaded Playlist",
+                    format!("{} offline tracks", self.downloaded_queue.len()),
+                    IconKind::Download,
+                ),
+                folder_card(
+                    LibraryFolderFilter::ImportedPlaylists,
+                    "Imported Playlists",
+                    format!("{} collections", self.playlists.len()),
+                    IconKind::QueueList,
+                ),
+                folder_card(
+                    LibraryFolderFilter::LocalFiles,
+                    "Local Folders",
+                    format!("{} tracks", self.local_queue.len()),
+                    IconKind::Folder,
+                ),
+            ]
+            .spacing(10),
+        );
+
+        let show_playlists = matches!(
+            self.library_filter,
+            LibraryFolderFilter::All | LibraryFolderFilter::ImportedPlaylists
+        );
+        let show_downloads = matches!(
+            self.library_filter,
+            LibraryFolderFilter::All | LibraryFolderFilter::Downloaded
+        );
+        let show_local = matches!(
+            self.library_filter,
+            LibraryFolderFilter::All | LibraryFolderFilter::LocalFiles
+        );
+
+        if show_playlists {
+            let mut pl_row = Row::new().spacing(12);
+            if self.playlists.is_empty() {
+                col = col.push(
+                    container(
+                        row![
+                            text("No imported playlists yet.").size(13).color(c.text_secondary),
+                            horizontal_space(),
+                            button(text("Import Playlist").size(12))
+                                .padding([6, 12])
+                                .on_press(Message::Navigate(NavDestination::Playlists))
+                                .style(pill_button_style(c, true)),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(12)
+                    .style(panel_style(c, c.surface_raised, 12.0)),
+                );
+            } else {
+                col = col.push(
+                    row![
+                        text("Imported & Saved Playlists")
+                            .size(16)
+                            .font(FONT_BOLD)
+                            .color(c.text_primary),
+                        horizontal_space(),
+                        button(text("Import Link +").size(11))
+                            .padding([5, 11])
+                            .on_press(Message::Navigate(NavDestination::Playlists))
+                            .style(chip_button_style(c, false)),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+                for pl in &self.playlists {
+                    let art = self.view_collection_mosaic(c, "", &pl.tracks, 124.0);
+                    pl_row = pl_row.push(
+                        button(
+                            column![
+                                art,
+                                uni_text(&pl.title)
+                                    .size(13)
+                                    .font(FONT_MEDIUM)
+                                    .color(c.text_primary)
+                                    .wrapping(Wrapping::None),
+                                uni_text(format!("{} tracks", pl.tracks.len()))
+                                    .size(11)
+                                    .color(c.text_secondary)
+                                    .wrapping(Wrapping::None),
+                            ]
+                            .spacing(6)
+                            .width(Length::Fixed(132.0))
+                            .clip(true),
+                        )
+                        .padding(10)
+                        .on_press(Message::OpenSavedPlaylist(pl.id))
+                        .style(card_button_style(c)),
+                    );
+                }
+                col = col.push(
+                    scrollable(pl_row)
+                        .direction(scrollable::Direction::Horizontal(Default::default()))
+                        .style(scrollable_style(c)),
+                );
+            }
+        }
+
+        if show_local {
+            col = col.push(
+                row![
+                    text_input(
+                        "Add local music folder path (e.g. /home/user/Music)...",
+                        &self.local_folder_input
+                    )
                     .on_input(Message::LocalFolderInputChanged)
                     .on_submit(Message::AddLocalFolder)
                     .padding(10)
                     .style(input_style(c))
                     .width(Length::Fill),
-                button(text("Add Folder").size(13))
-                    .padding([10, 16])
-                    .on_press(Message::AddLocalFolder)
-                    .style(pill_button_style(c, true)),
-            ]
-            .spacing(10),
-        );
+                    button(text("Add Folder").size(13))
+                        .padding([10, 16])
+                        .on_press(Message::AddLocalFolder)
+                        .style(pill_button_style(c, true)),
+                ]
+                .spacing(10),
+            );
+        }
 
-        if !self.downloaded_queue.is_empty() {
-            col = col.push(text("Downloaded Tracks").size(18).color(c.text_primary));
-            for (idx, t) in self.downloaded_queue.iter().take(12).enumerate() {
+        let active_queue = match self.library_filter {
+            LibraryFolderFilter::Downloaded => &self.downloaded_queue,
+            LibraryFolderFilter::LocalFiles => &self.local_queue,
+            LibraryFolderFilter::ImportedPlaylists => {
+                return col.height(Length::Fill).into();
+            }
+            LibraryFolderFilter::All => {
+                if !self.downloaded_queue.is_empty() && self.local_queue.is_empty() {
+                    &self.downloaded_queue
+                } else {
+                    &self.local_queue
+                }
+            }
+        };
+
+        if show_downloads && self.library_filter == LibraryFolderFilter::All && !self.downloaded_queue.is_empty() {
+            col = col.push(
+                row![
+                    text(format!("Downloaded Playlist ({})", self.downloaded_queue.len()))
+                        .size(16)
+                        .font(FONT_BOLD)
+                        .color(c.text_primary),
+                    horizontal_space(),
+                    button(icon_label(IconKind::Play, "Play Downloads", 12.0, 11.0, on_accent(c)))
+                        .padding([6, 12])
+                        .on_press(Message::PlayTrack(Arc::clone(&self.downloaded_queue), 0))
+                        .style(pill_button_style(c, true)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            for (idx, t) in self.downloaded_queue.iter().take(8).enumerate() {
                 col = col.push(self.view_track_row(c, t, &self.downloaded_queue, idx));
             }
         }
 
-        col = col.push(
-            text(format!("Local Files ({})", self.local_queue.len()))
-                .size(18)
-                .color(c.text_primary),
-        );
-        col = col.push(self.view_track_list_scrollable(c, &self.local_queue));
+        let section_title = match self.library_filter {
+            LibraryFolderFilter::Downloaded => format!("Downloaded Playlist ({})", active_queue.len()),
+            _ => format!("Local Files ({})", active_queue.len()),
+        };
+        if show_local || self.library_filter == LibraryFolderFilter::Downloaded {
+            col = col.push(
+                text(section_title)
+                    .size(16)
+                    .font(FONT_BOLD)
+                    .color(c.text_primary),
+            );
+            col = col.push(self.view_track_list_scrollable(c, active_queue));
+        }
 
         col.height(Length::Fill).into()
     }
@@ -5130,7 +5946,7 @@ impl LastWaveApp {
             return container(
                 column![
                     ui_icon(IconKind::MusicNote, 36.0, c.text_tertiary),
-                    text("Nothing Playing").size(24).color(c.text_primary),
+                    text("Nothing Playing").size(24).font(FONT_BOLD).color(c.text_primary),
                     text("Pick a song from Home, Search, or your Liked Songs.")
                         .size(14)
                         .color(c.text_secondary),
@@ -5149,71 +5965,124 @@ impl LastWaveApp {
         let left_pct = (split * 100.0).round() as u16;
         let right_pct = (100u16).saturating_sub(left_pct).max(20);
         let liked = self.is_liked(track);
-
-        let next_np_style = match self.prefs.lw_now_playing_style {
-            NowPlayingStyle::FullBleed => NowPlayingStyle::Minimal,
-            NowPlayingStyle::Minimal => NowPlayingStyle::Immersive,
-            NowPlayingStyle::Immersive => NowPlayingStyle::FullBleed,
-        };
-        let np_style_label = match self.prefs.lw_now_playing_style {
-            NowPlayingStyle::FullBleed => "Full-Bleed",
-            NowPlayingStyle::Minimal => "Minimal",
-            NowPlayingStyle::Immersive => "Immersive",
-        };
-
-        let header_bar = row![
-            with_shortcut_tip(
-                c,
-                button(icon_label(IconKind::Back, "Back", 13.0, 12.0, c.text_primary))
-                    .padding([6, 12])
-                    .on_press(Message::NavBack)
-                    .style(ghost_button_style(c, false)),
-                "Back (Esc / Alt+Left)",
-                tooltip::Position::Bottom,
-            ),
-            text("NOW PLAYING").size(11).color(c.text_tertiary),
-            container(
-                text(format!(
-                    "{} · {}",
-                    self.snap.quality_badge,
-                    self.snap.bit_perfect_status.label()
-                ))
-                .size(11)
-                .color(c.text_secondary),
+        let show_lyrics = self.prefs.lw_now_playing_lyrics_visible;
+        let cover_tint = self.tint_for_url(c, &track.artwork_url);
+        let stage_tint = if c.is_light {
+            cover_tint
+        } else {
+            Color::from_rgb(
+                cover_tint.r.min(0.56),
+                cover_tint.g.min(0.56),
+                cover_tint.b.min(0.56),
             )
-            .padding([4, 10])
-            .style(panel_style(c, c.surface_raised, 999.0)),
-            horizontal_space(),
-            button(text(format!("Style: {np_style_label}")).size(11))
-                .padding([5, 11])
-                .on_press(Message::SelectNowPlayingStyle(next_np_style))
-                .style(chip_button_style(c, false)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-        let art_card = with_shortcut_tip(
-            c,
-            button(
-                container(self.artwork_widget(c, &track.artwork_url, 320.0))
-                    .padding(6)
-                    .style(art_frame_style(c, 16.0)),
-            )
-            .padding(0)
-            .on_press(Message::GoToAlbumOfTrack(track.clone()))
-            .style(ghost_button_style(c, false)),
-            "Open Album Page",
-            tooltip::Position::Top,
+        };
+        let stage_bg = lerp_color(
+            c.bg_deep,
+            stage_tint,
+            if c.is_light { 0.14 } else { 0.24 },
         );
 
+        let top_controls: Element<'_, Message> = if self.window_fullscreen {
+            row![
+                with_shortcut_tip(
+                    c,
+                    button(ui_icon(IconKind::Back, 16.0, c.text_primary))
+                        .width(Length::Fixed(34.0))
+                        .height(Length::Fixed(34.0))
+                        .on_press(Message::ToggleWindowFullscreen)
+                        .style(chip_button_style(c, false)),
+                    "Exit Fullscreen (F11 / Esc)",
+                    tooltip::Position::Bottom,
+                ),
+                horizontal_space(),
+                with_shortcut_tip(
+                    c,
+                    button(ui_icon(
+                        IconKind::MoreDots,
+                        15.0,
+                        if self.now_playing_menu_open { c.accent } else { c.text_primary },
+                    ))
+                    .padding([7, 9])
+                    .on_press(Message::ToggleNowPlayingMenu)
+                    .style(chip_button_style(c, self.now_playing_menu_open)),
+                    "Now Playing Options",
+                    tooltip::Position::Bottom,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            row![
+                with_shortcut_tip(
+                    c,
+                    button(icon_label(IconKind::Back, "Back", 13.0, 12.0, c.text_primary))
+                        .padding([6, 12])
+                        .on_press(Message::NavBack)
+                        .style(ghost_button_style(c, false)),
+                    "Back (Esc / Alt+Left)",
+                    tooltip::Position::Bottom,
+                ),
+                container(
+                    text(format!(
+                        "{} · {}",
+                        self.snap.quality_badge,
+                        self.snap.bit_perfect_status.label()
+                    ))
+                    .size(11)
+                    .color(c.text_secondary),
+                )
+                .padding([4, 10])
+                .style(panel_style(c, c.surface_raised, 999.0)),
+                horizontal_space(),
+                with_shortcut_tip(
+                    c,
+                    button(ui_icon(
+                        IconKind::Expand,
+                        15.0,
+                        if self.window_fullscreen { c.accent } else { c.text_primary },
+                    ))
+                    .padding([7, 9])
+                    .on_press(Message::ToggleWindowFullscreen)
+                    .style(chip_button_style(c, self.window_fullscreen)),
+                    "Fullscreen Window",
+                    tooltip::Position::Bottom,
+                ),
+                with_shortcut_tip(
+                    c,
+                    button(ui_icon(
+                        IconKind::MoreDots,
+                        15.0,
+                        if self.now_playing_menu_open { c.accent } else { c.text_primary },
+                    ))
+                    .padding([7, 9])
+                    .on_press(Message::ToggleNowPlayingMenu)
+                    .style(chip_button_style(c, self.now_playing_menu_open)),
+                    "Now Playing Options",
+                    tooltip::Position::Bottom,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
         let mut meta_left = column![
-            uni_text(&track.title).size(24).color(c.text_primary),
+            uni_text(&track.title)
+                .size(25)
+                .font(FONT_BOLD)
+                .color(c.text_primary),
             with_shortcut_tip(
                 c,
-                button(uni_text(&track.artist).size(15).color(c.text_secondary))
-                    .padding([2, 0])
-                    .on_press(Message::GoToArtistOfTrack(track.clone()))
-                    .style(ghost_button_style(c, false)),
+                button(
+                    uni_text(&track.artist)
+                        .size(15)
+                        .font(FONT_MEDIUM)
+                        .color(c.text_secondary),
+                )
+                .padding([2, 0])
+                .on_press(Message::GoToArtistOfTrack(track.clone()))
+                .style(ghost_button_style(c, false)),
                 "Open Artist Page",
                 tooltip::Position::Top,
             ),
@@ -5232,111 +6101,471 @@ impl LastWaveApp {
             ));
         }
 
-        let left = column![
-            vertical_space(),
-            art_card,
-            row![
-                meta_left,
-                with_shortcut_tip(
-                    c,
-                    button(ui_icon(
-                        if liked {
-                            IconKind::HeartFilled
-                        } else {
-                            IconKind::HeartOutline
-                        },
-                        22.0,
-                        if liked { c.accent } else { c.text_secondary },
-                    ))
-                    .padding([8, 10])
-                    .on_press(Message::ToggleLike(track.clone()))
-                    .style(ghost_button_style(c, liked)),
-                    "Like / Unlike (L)",
-                    tooltip::Position::Top,
-                ),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .width(Length::Fixed(332.0)),
-            row![
-                button(
-                    text(format!("{} · {}", self.snap.stream_codec, self.snap.quality_badge))
-                        .size(11)
-                        .color(if self.right_panel == RightPanelKind::FormatDetails {
-                            c.accent
-                        } else {
-                            c.text_secondary
-                        }),
-                )
-                .padding([5, 11])
-                .on_press(Message::ToggleFormatDetails)
-                .style(chip_button_style(c, self.right_panel == RightPanelKind::FormatDetails)),
-                with_shortcut_tip(
-                    c,
-                    button(text("Equalizer").size(11))
-                        .padding([5, 11])
-                        .on_press(Message::ToggleEqualizer)
-                        .style(chip_button_style(c, self.right_panel == RightPanelKind::Equalizer)),
-                    "Toggle Equalizer (E)",
-                    tooltip::Position::Top,
-                ),
-            ]
-            .spacing(8)
-            .width(Length::Fixed(332.0)),
-            container(
-                Canvas::new(AudioVisualizerCanvas {
-                    vu_level: self.snap.vu_level,
-                    phase: self.anim_phase,
-                    is_playing: self.snap.is_playing,
-                    accent: c.accent,
-                    accent_dim: c.surface_overlay,
+        let like_btn = with_shortcut_tip(
+            c,
+            button(ui_icon(
+                if liked {
+                    IconKind::HeartFilled
+                } else {
+                    IconKind::HeartOutline
+                },
+                22.0,
+                if liked { c.accent } else { c.text_secondary },
+            ))
+            .padding([8, 10])
+            .on_press(Message::ToggleLike(track.clone()))
+            .style(ghost_button_style(c, liked)),
+            "Like / Unlike (L)",
+            tooltip::Position::Top,
+        );
+
+        let stage_body: Element<'_, Message> = match self.prefs.lw_now_playing_style {
+            NowPlayingStyle::FullBleed => {
+                let hero_handle = self.resolved_artwork_handle(&track.artwork_url, 512.0);
+                let bleed_art: Element<'_, Message> = if let Some(handle) = hero_handle {
+                    iced_image(handle.clone())
+                        .content_fit(iced::ContentFit::Cover)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                } else {
+                    container(ui_icon(IconKind::MusicNote, 64.0, c.text_tertiary))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(move |_| box_style(stage_bg, Color::TRANSPARENT, 0.0))
+                        .into()
+                };
+
+                let edge_fade = Canvas::new(FullBleedEdgeFadeCanvas {
+                    bg: stage_bg,
+                    fade_right: show_lyrics,
                 })
-                .width(Length::Fixed(320.0))
-                .height(Length::Fixed(42.0)),
-            )
-            .padding([6, 6])
-            .style(panel_style(c, c.surface_raised, 12.0)),
-            vertical_space(),
-        ]
-        .spacing(14)
-        .align_x(Alignment::Center)
-        .width(Length::FillPortion(left_pct))
-        .height(Length::Fill);
+                .width(Length::Fill)
+                .height(Length::Fill);
 
-        let resizing_np = self.resizing == Some(ResizeTarget::NowPlayingSplit);
-        let split_handle = mouse_area(
-            container(Space::new(Length::Fill, Length::Fill))
-                .width(Length::Fixed(5.0))
+                let cover_layer: Element<'_, Message> = if show_lyrics {
+                    row![
+                        container(stack![bleed_art, edge_fade])
+                            .width(Length::FillPortion(46))
+                            .height(Length::Fill),
+                        Space::with_width(Length::FillPortion(54)),
+                    ]
+                    .height(Length::Fill)
+                    .into()
+                } else {
+                    container(stack![bleed_art, edge_fade])
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                };
+
+                let floating_meta = container(
+                    column![
+                        vertical_space(),
+                        row![meta_left, like_btn]
+                            .spacing(12)
+                            .align_y(Alignment::Center),
+                        row![
+                            button(
+                                text(format!("{} · {}", self.snap.stream_codec, self.snap.quality_badge))
+                                    .size(11)
+                                    .color(c.text_secondary),
+                            )
+                            .padding([4, 10])
+                            .on_press(Message::ToggleFormatDetails)
+                            .style(chip_button_style(c, self.right_panel == RightPanelKind::FormatDetails)),
+                            button(text("Equalizer").size(11))
+                                .padding([4, 10])
+                                .on_press(Message::ToggleEqualizer)
+                                .style(chip_button_style(c, self.right_panel == RightPanelKind::Equalizer)),
+                        ]
+                        .spacing(8),
+                    ]
+                    .spacing(10),
+                )
+                .width(Length::Fill)
                 .height(Length::Fill)
-                .style(resize_handle_style(c, resizing_np)),
-        )
-        .on_press(Message::StartResize(ResizeTarget::NowPlayingSplit))
-        .interaction(iced::mouse::Interaction::ResizingHorizontally);
+                .padding([24, 28]);
 
-        let right = container(self.view_fullscreen_lyrics_stage(c))
-            .width(Length::FillPortion(right_pct))
-            .height(Length::Fill)
-            .padding([14, 18])
-            .style(panel_style(c, c.surface, 16.0));
+                let content_row: Element<'_, Message> = if show_lyrics {
+                    row![
+                        container(floating_meta)
+                            .width(Length::FillPortion(44))
+                            .height(Length::Fill),
+                        container(self.view_fullscreen_lyrics_stage(c, true, true, stage_bg))
+                            .width(Length::FillPortion(56))
+                            .height(Length::Fill)
+                            .padding(Padding {
+                                top: if self.window_fullscreen { 44.0 } else { 54.0 },
+                                right: 32.0,
+                                bottom: 18.0,
+                                left: 16.0,
+                            }),
+                    ]
+                    .spacing(0)
+                    .height(Length::Fill)
+                    .into()
+                } else {
+                    container(floating_meta)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                };
 
-        container(
-            column![
-                header_bar,
-                row![left, split_handle, right]
-                    .spacing(14)
-                    .height(Length::Fill),
-            ]
-            .spacing(12)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding([14, 18])
-        .style(ambient_stage_style(c))
-        .into()
+                let floating_top = container(top_controls)
+                    .width(Length::Fill)
+                    .padding([14, 18]);
+
+                let backdrop = container(Space::new(Length::Fill, Length::Fill))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| box_style(stage_bg, Color::TRANSPARENT, 0.0));
+
+                container(stack![backdrop, cover_layer, content_row, floating_top])
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| box_style(stage_bg, Color::TRANSPARENT, 0.0))
+                    .into()
+            }
+            NowPlayingStyle::Minimal => {
+                let art_box = container(
+                    button(
+                        container(self.artwork_widget(c, &track.artwork_url, 250.0))
+                            .padding(4)
+                            .style(art_frame_style(c, 16.0)),
+                    )
+                    .padding(0)
+                    .on_press(Message::GoToAlbumOfTrack(track.clone()))
+                    .style(ghost_button_style(c, false)),
+                )
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center);
+
+                let minimal_left = column![
+                    vertical_space(),
+                    art_box,
+                    row![meta_left, like_btn]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fixed(300.0)),
+                    vertical_space(),
+                ]
+                .spacing(16)
+                .align_x(Alignment::Center)
+                .height(Length::Fill);
+
+                let main_row = if show_lyrics {
+                    row![
+                        container(minimal_left)
+                            .width(Length::FillPortion(44))
+                            .height(Length::Fill)
+                            .align_x(Alignment::Center),
+                        container(self.view_fullscreen_lyrics_stage(c, true, true, c.bg))
+                            .width(Length::FillPortion(56))
+                            .height(Length::Fill)
+                            .padding([10, 20]),
+                    ]
+                    .spacing(18)
+                    .height(Length::Fill)
+                } else {
+                    row![
+                        container(minimal_left)
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(Alignment::Center),
+                    ]
+                    .height(Length::Fill)
+                };
+
+                container(
+                    column![top_controls, main_row]
+                        .spacing(12)
+                        .height(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([14, 18])
+                .into()
+            }
+            NowPlayingStyle::Immersive => {
+                let art_card = container(
+                    button(
+                        container(self.artwork_widget(c, &track.artwork_url, 320.0))
+                            .padding(6)
+                            .style(art_frame_style(c, 16.0)),
+                    )
+                    .padding(0)
+                    .on_press(Message::GoToAlbumOfTrack(track.clone()))
+                    .style(ghost_button_style(c, false)),
+                )
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center);
+
+                let left = column![
+                    vertical_space(),
+                    art_card,
+                    row![meta_left, like_btn]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fixed(332.0)),
+                    row![
+                        button(
+                            text(format!("{} · {}", self.snap.stream_codec, self.snap.quality_badge))
+                                .size(11)
+                                .color(if self.right_panel == RightPanelKind::FormatDetails {
+                                    c.accent
+                                } else {
+                                    c.text_secondary
+                                }),
+                        )
+                        .padding([5, 11])
+                        .on_press(Message::ToggleFormatDetails)
+                        .style(chip_button_style(c, self.right_panel == RightPanelKind::FormatDetails)),
+                        with_shortcut_tip(
+                            c,
+                            button(text("Equalizer").size(11))
+                                .padding([5, 11])
+                                .on_press(Message::ToggleEqualizer)
+                                .style(chip_button_style(c, self.right_panel == RightPanelKind::Equalizer)),
+                            "Toggle Equalizer (E)",
+                            tooltip::Position::Top,
+                        ),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fixed(332.0)),
+                    container(
+                        Canvas::new(AudioVisualizerCanvas {
+                            vu_level: self.snap.vu_level,
+                            phase: self.anim_phase,
+                            is_playing: self.snap.is_playing,
+                            accent: c.accent,
+                            accent_dim: c.surface_overlay,
+                        })
+                        .width(Length::Fixed(320.0))
+                        .height(Length::Fixed(42.0)),
+                    )
+                    .padding([6, 6])
+                    .style(panel_style(c, c.surface_raised, 12.0)),
+                    vertical_space(),
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center)
+                .width(if show_lyrics {
+                    Length::FillPortion(left_pct)
+                } else {
+                    Length::Fill
+                })
+                .height(Length::Fill);
+
+                let body = if show_lyrics {
+                    let resizing_np = self.resizing == Some(ResizeTarget::NowPlayingSplit);
+                    let split_handle = mouse_area(
+                        container(Space::new(Length::Fill, Length::Fill))
+                            .width(Length::Fixed(5.0))
+                            .height(Length::Fill)
+                            .style(resize_handle_style(c, resizing_np)),
+                    )
+                    .on_press(Message::StartResize(ResizeTarget::NowPlayingSplit))
+                    .interaction(iced::mouse::Interaction::ResizingHorizontally);
+
+                    let right = container(self.view_fullscreen_lyrics_stage(c, false, false, c.surface))
+                        .width(Length::FillPortion(right_pct))
+                        .height(Length::Fill)
+                        .padding([14, 18])
+                        .style(panel_style(c, c.surface, 16.0));
+
+                    row![left, split_handle, right]
+                        .spacing(14)
+                        .height(Length::Fill)
+                } else {
+                    row![left].height(Length::Fill)
+                };
+
+                container(
+                    column![top_controls, body]
+                        .spacing(12)
+                        .height(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([14, 18])
+                .style(ambient_stage_style(c))
+                .into()
+            }
+        };
+
+        if self.now_playing_menu_open {
+            stack![stage_body, self.view_now_playing_menu(c)].into()
+        } else {
+            stage_body
+        }
     }
 
-    fn view_fullscreen_lyrics_stage(&self, c: UiColors) -> Element<'_, Message> {
+    fn view_now_playing_menu(&self, c: UiColors) -> Element<'_, Message> {
+        let offset_secs = self.prefs.lw_lyrics_offset_ms as f32 / 1000.0;
+        let text_size_label = if self.prefs.lw_lyrics_font_scale < 0.92 {
+            "Compact"
+        } else if self.prefs.lw_lyrics_font_scale > 1.10 {
+            "Large"
+        } else {
+            "Medium"
+        };
+        let source_label = self
+            .lyrics
+            .as_ref()
+            .filter(|l| !l.source.is_empty())
+            .map(|l| l.source.as_str())
+            .unwrap_or("Auto Race");
+
+        let menu_toggle_row = |label: &'static str, active: bool, val: &'static str, msg: Message| -> Element<'_, Message> {
+            button(
+                row![
+                    text(label).size(12).color(c.text_primary),
+                    horizontal_space(),
+                    text(val)
+                        .size(12)
+                        .color(if active { c.accent } else { c.text_tertiary }),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([7, 10])
+            .on_press(msg)
+            .style(ghost_button_style(c, false))
+            .into()
+        };
+
+        let mut style_pills = row![].spacing(6);
+        for (st, lbl) in [
+            (NowPlayingStyle::FullBleed, "Full Bleed"),
+            (NowPlayingStyle::Minimal, "Minimal"),
+            (NowPlayingStyle::Immersive, "Immersive"),
+        ] {
+            let active = self.prefs.lw_now_playing_style == st;
+            style_pills = style_pills.push(
+                button(text(lbl).size(11))
+                    .width(Length::FillPortion(1))
+                    .padding([6, 8])
+                    .on_press(Message::SelectNowPlayingStyle(st))
+                    .style(pill_button_style(c, active)),
+            );
+        }
+
+        let card = container(
+            column![
+                row![
+                    text("Lyrics offset").size(12).color(c.text_primary),
+                    horizontal_space(),
+                    button(text("-").size(12))
+                        .padding([2, 8])
+                        .on_press(Message::AdjustLyricsOffsetMs(-200))
+                        .style(chip_button_style(c, false)),
+                    text(format!("{offset_secs:+.1}s"))
+                        .size(11)
+                        .color(c.text_secondary),
+                    button(text("+").size(12))
+                        .padding([2, 8])
+                        .on_press(Message::AdjustLyricsOffsetMs(200))
+                        .style(chip_button_style(c, false)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                row![
+                    text("Lyrics source").size(12).color(c.text_primary),
+                    horizontal_space(),
+                    pick_list(
+                        LyricsProviderId::ALL,
+                        Some(self.lyrics_preferred),
+                        Message::SelectLyricsProvider,
+                    )
+                    .width(Length::Fixed(135.0))
+                    .padding([4, 8])
+                    .text_size(11)
+                    .style(pick_list_style(c))
+                    .menu_style(menu_style(c)),
+                ]
+                .align_y(Alignment::Center),
+                text(format!("Active: {source_label}"))
+                    .size(10)
+                    .color(c.text_tertiary),
+                menu_toggle_row(
+                    "Romanisation",
+                    self.prefs.lw_romanize_lyrics,
+                    if self.prefs.lw_romanize_lyrics { "On" } else { "Off" },
+                    Message::ToggleRomanizeLyrics,
+                ),
+                menu_toggle_row(
+                    "Active char glow",
+                    self.prefs.lw_lyrics_glow,
+                    if self.prefs.lw_lyrics_glow { "On" } else { "Off" },
+                    Message::ToggleLyricsGlow,
+                ),
+                menu_toggle_row(
+                    "Text size",
+                    true,
+                    text_size_label,
+                    Message::CycleLyricsTextSize,
+                ),
+                menu_toggle_row(
+                    "Lyrics",
+                    self.prefs.lw_now_playing_lyrics_visible,
+                    if self.prefs.lw_now_playing_lyrics_visible { "Visible" } else { "Hidden" },
+                    Message::ToggleNowPlayingLyricsVisible,
+                ),
+                menu_toggle_row(
+                    "UI animations",
+                    self.prefs.lw_animations_enabled,
+                    if self.prefs.lw_animations_enabled { "On" } else { "Off" },
+                    Message::ToggleAnimationsEnabled,
+                ),
+                menu_toggle_row(
+                    "Fullscreen",
+                    self.window_fullscreen,
+                    if self.window_fullscreen { "On" } else { "Off" },
+                    Message::ToggleWindowFullscreen,
+                ),
+                container(Space::with_height(1))
+                    .width(Length::Fill)
+                    .style(move |_| box_style(Color { a: 0.22, ..c.outline_soft }, Color::TRANSPARENT, 0.0)),
+                text("NOW PLAYING STYLE").size(10).font(FONT_BOLD).color(c.text_tertiary),
+                style_pills,
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fixed(278.0))
+        .padding(14)
+        .style(modal_style(c, 14.0));
+
+        let backdrop = mouse_area(
+            container(
+                column![
+                    row![horizontal_space(), card],
+                    vertical_space(),
+                ],
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: 52.0,
+                right: 18.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        )
+        .on_press(Message::CloseNowPlayingMenu);
+
+        backdrop.into()
+    }
+
+    fn view_fullscreen_lyrics_stage(
+        &self,
+        c: UiColors,
+        minimal_chrome: bool,
+        left_aligned: bool,
+        fade_surface: Color,
+    ) -> Element<'_, Message> {
         let source_label = self
             .lyrics
             .as_ref()
@@ -5371,8 +6600,8 @@ impl LastWaveApp {
 
         let is_synced = self.lyrics.as_ref().map(|l| l.is_synced).unwrap_or(false);
         let mut hdr = row![
-            text("Synced Lyrics").size(16).color(c.text_primary),
-            container(text(sync_tag).size(9).color(c.accent))
+            text("Synced Lyrics").size(16).font(FONT_BOLD).color(c.text_primary),
+            container(text(sync_tag).size(9).font(FONT_BOLD).color(c.accent))
                 .padding([3, 8])
                 .style(move |_| box_style(
                     Color { a: 0.14, ..c.accent },
@@ -5392,7 +6621,7 @@ impl LastWaveApp {
             hdr = hdr.push(
                 button(icon_label(
                     IconKind::Refresh,
-                    "Resync",
+                    "Return to current",
                     13.0,
                     11.0,
                     pill_fg(c, true),
@@ -5409,11 +6638,25 @@ impl LastWaveApp {
                 .style(pill_button_style(c, false)),
         );
 
+        let col_align = if left_aligned {
+            Alignment::Start
+        } else {
+            Alignment::Center
+        };
+        let text_align = if left_aligned {
+            iced::alignment::Horizontal::Left
+        } else {
+            iced::alignment::Horizontal::Center
+        };
+
         let body: Element<'_, Message> = if self.lyrics_loading {
             container(
                 column![
-                    text("Finding synced lyrics...").size(20).color(c.text_primary),
-                    text("Racing 15 providers (LastWave, Apple Music, LRCLIB, lrc.red, BetterLyrics, LyricsPlus, Unison, Kugou)")
+                    text("Finding synced lyrics...")
+                        .size(20)
+                        .font(FONT_BOLD)
+                        .color(c.text_primary),
+                    text("Racing 15 providers (LastWave, Apple Music, LRCLIB, lrc.red, BetterLyrics, LyricsPlus)")
                         .size(12)
                         .color(c.text_tertiary),
                 ]
@@ -5443,7 +6686,7 @@ impl LastWaveApp {
                 .align_y(Alignment::Center)
                 .into()
             } else if lyr.is_synced {
-                let pos_ms = self.snap.position_ms as i64;
+                let pos_ms = self.effective_lyrics_pos_ms();
                 let active_line_idx = lyr.active_line_index(pos_ms);
                 let active_time = active_line_idx
                     .and_then(|i| lyr.lines.get(i))
@@ -5464,9 +6707,9 @@ impl LastWaveApp {
                 }
 
                 let mut col = Column::new()
-                    .spacing(10)
+                    .spacing(12)
                     .width(Length::Fill)
-                    .align_x(Alignment::Center);
+                    .align_x(col_align);
                 col = col.push(Space::with_height(self.lyrics_top_pad()));
 
                 let mut flat_idx = 0usize;
@@ -5478,19 +6721,23 @@ impl LastWaveApp {
                         let line = &group.lead_line;
                         let is_break = flat_idx > 0 && (line.time_ms - prev_end_ms) > 4500;
                         if is_break {
+                            let w0 = ((self.anim_phase * 1.4).sin() * 0.5 + 0.5).clamp(0.25, 0.90);
+                            let w1 = ((self.anim_phase * 1.4 + 0.9).sin() * 0.5 + 0.5).clamp(0.25, 0.90);
+                            let w2 = ((self.anim_phase * 1.4 + 1.8).sin() * 0.5 + 0.5).clamp(0.25, 0.90);
                             col = col.push(
                                 container(
                                     row![
-                                        ui_icon(IconKind::Dot, 10.0, c.accent),
-                                        ui_icon(IconKind::Dot, 10.0, c.accent),
-                                        ui_icon(IconKind::Dot, 10.0, c.accent),
+                                        text("♪").size(15).color(Color { a: 0.72, ..c.text_primary }),
+                                        ui_icon(IconKind::Dot, 8.0, Color { a: w0, ..c.text_primary }),
+                                        ui_icon(IconKind::Dot, 8.0, Color { a: w1, ..c.text_primary }),
+                                        ui_icon(IconKind::Dot, 8.0, Color { a: w2, ..c.text_primary }),
                                     ]
-                                    .spacing(8)
+                                    .spacing(7)
                                     .align_y(Alignment::Center),
                                 )
-                                .padding([6, 0])
+                                .padding([6, 12])
                                 .width(Length::Fill)
-                                .align_x(Alignment::Center),
+                                .align_x(col_align),
                             );
                         }
 
@@ -5503,21 +6750,23 @@ impl LastWaveApp {
                             flat_idx
                         };
 
-                        let (font_px, alpha) = if is_active {
-                            (25.0_f32, 1.0_f32)
+                        let scale = self.prefs.lw_lyrics_font_scale.clamp(0.8, 1.35);
+                        let (base_px, alpha) = if is_active {
+                            (29.0_f32, 1.0_f32)
                         } else if !following {
-                            (18.0_f32, if is_past { 0.72 } else { 0.85 })
+                            (21.0_f32, if is_past { 0.62 } else { 0.76 })
                         } else {
                             match dist {
-                                1 => (19.0_f32, if is_past { 0.56 } else { 0.66 }),
-                                2 => (16.5_f32, if is_past { 0.35 } else { 0.44 }),
-                                3 => (15.5_f32, if is_past { 0.21 } else { 0.28 }),
-                                _ => (14.5_f32, 0.12_f32),
+                                1 => (23.0_f32, if is_past { 0.44 } else { 0.54 }),
+                                2 => (20.5_f32, if is_past { 0.27 } else { 0.35 }),
+                                3 => (19.0_f32, if is_past { 0.16 } else { 0.22 }),
+                                _ => (17.5_f32, 0.10_f32),
                             }
                         };
+                        let font_px = base_px * scale;
 
                         let base_col = if is_active {
-                            c.text_primary
+                            lerp_color(c.text_primary, Color::WHITE, 0.25)
                         } else if is_past && !following {
                             Color {
                                 a: alpha,
@@ -5537,34 +6786,34 @@ impl LastWaveApp {
                             pos_ms,
                             font_px,
                             base_col,
-                            true,
+                            !left_aligned,
                         );
 
                         let mut block = Column::new()
                             .spacing(4)
                             .width(Length::Fill)
-                            .align_x(Alignment::Center);
+                            .align_x(col_align);
                         block = block.push(main_line);
                         if self.prefs.lw_romanize_lyrics && !line.transliteration.is_empty() {
                             block = block.push(
                                 uni_text(line.transliteration.clone())
-                                    .size((font_px * 0.62).max(11.0))
+                                    .size((font_px * 0.56).max(11.0))
                                     .color(Color {
-                                        a: (alpha * 0.85).max(0.2),
-                                        ..c.text_tertiary
+                                        a: (alpha * 0.80).max(0.22),
+                                        ..c.text_secondary
                                     })
-                                    .align_x(iced::alignment::Horizontal::Center),
+                                    .align_x(text_align),
                             );
                         }
                         for bg in &group.background_sublines {
                             block = block.push(
                                 uni_text(bg.text.clone())
-                                    .size((font_px * 0.68).max(12.0))
+                                    .size((font_px * 0.62).max(12.0))
                                     .color(Color {
-                                        a: (alpha * 0.75).max(0.18),
+                                        a: (alpha * 0.72).max(0.18),
                                         ..c.text_secondary
                                     })
-                                    .align_x(iced::alignment::Horizontal::Center),
+                                    .align_x(text_align),
                             );
                         }
 
@@ -5573,18 +6822,18 @@ impl LastWaveApp {
                             container(
                                 button(block)
                                     .width(Length::Fill)
-                                    .padding([11, 18])
+                                    .padding([6, 12])
                                     .on_press(Message::SeekLyricLine(target_ms))
                                     .style(lyric_card_style(c, is_active)),
                             )
-                            .max_width(600.0)
+                            .max_width(660.0)
                             .width(Length::Fill),
                         );
 
                         prev_end_ms = line.time_ms + line.duration_ms.max(800);
                         flat_idx += 1;
                     }
-                    col = col.push(Space::with_height(12));
+                    col = col.push(Space::with_height(8));
                 }
 
                 col = col.push(Space::with_height(self.lyrics_bottom_pad()));
@@ -5596,17 +6845,13 @@ impl LastWaveApp {
                     .width(Length::Fill)
                     .style(scrollable_style(c));
 
-                let fade_surface = Color {
-                    a: 1.0,
-                    ..c.surface
-                };
                 let top_fade = Canvas::new(LyricsFadeCanvas {
                     top: true,
                     surface: fade_surface,
                     cache: &self.top_fade_cache,
                 })
                 .width(Length::Fill)
-                .height(Length::Fixed(58.0));
+                .height(Length::Fixed(64.0));
 
                 let bottom_fade = column![
                     vertical_space(),
@@ -5616,7 +6861,7 @@ impl LastWaveApp {
                         cache: &self.bottom_fade_cache,
                     })
                     .width(Length::Fill)
-                    .height(Length::Fixed(64.0)),
+                    .height(Length::Fixed(72.0)),
                 ]
                 .height(Length::Fill)
                 .width(Length::Fill);
@@ -5634,18 +6879,18 @@ impl LastWaveApp {
                     column![
                         Space::with_height(36),
                         uni_text(&lyr.plain_lyrics)
-                            .size(18)
-                            .line_height(1.55)
+                            .size(19)
+                            .line_height(1.58)
                             .color(c.text_primary)
-                            .align_x(iced::alignment::Horizontal::Center),
+                            .align_x(text_align),
                         Space::with_height(48),
                     ]
                     .width(Length::Fill)
-                    .align_x(Alignment::Center),
+                    .align_x(col_align),
                 )
-                .max_width(580.0);
+                .max_width(640.0);
                 mouse_area(
-                    scrollable(container(plain).width(Length::Fill).align_x(Alignment::Center))
+                    scrollable(container(plain).width(Length::Fill).align_x(col_align))
                         .id(self.lyrics_scroll_id.clone())
                         .on_scroll(Message::NowPlayingLyricsScrolled)
                         .height(Length::Fill)
@@ -5675,10 +6920,40 @@ impl LastWaveApp {
         };
 
         let footer_hint = if !self.lyrics_auto_follow && is_synced {
-            "Browsing full lyrics — drag/scroll freely or click Resync to lock center"
+            "Browsing full lyrics — drag/scroll freely or click Return to current"
         } else {
             "Drag or scroll to browse full lyrics · Click any line to jump"
         };
+
+        if minimal_chrome {
+            if is_synced && !self.lyrics_auto_follow {
+                let return_pill = container(
+                    column![
+                        vertical_space(),
+                        row![
+                            horizontal_space(),
+                            button(icon_label(
+                                IconKind::Refresh,
+                                "Return to current",
+                                13.0,
+                                12.0,
+                                pill_fg(c, true),
+                            ))
+                            .padding([7, 14])
+                            .on_press(Message::ResyncLyrics)
+                            .style(pill_button_style(c, true)),
+                        ],
+                    ]
+                    .height(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([10, 12]);
+                return stack![container(body).width(Length::Fill).height(Length::Fill), return_pill]
+                    .into();
+            }
+            return container(body).width(Length::Fill).height(Length::Fill).into();
+        }
 
         column![
             hdr,
@@ -5712,7 +6987,17 @@ impl LastWaveApp {
                 a: 0.42,
                 ..c.text_primary
             };
-            let lit_col = c.accent;
+            let glow = self.prefs.lw_lyrics_glow;
+            let lit_col = if glow {
+                lerp_color(Color::WHITE, c.accent, 0.36)
+            } else {
+                c.text_primary
+            };
+            let active_char_col = if glow {
+                lerp_color(Color::WHITE, c.accent, 0.72)
+            } else {
+                c.text_primary
+            };
             let mut spans: Vec<Span<'_, Message, Font>> = Vec::new();
             let n_syl = line.syllables.len();
             for (s_idx, syl) in line.syllables.iter().enumerate() {
@@ -5720,27 +7005,43 @@ impl LastWaveApp {
                 if self.prefs.lw_char_by_char_lyrics {
                     let (done, cur, rest, frac) = split_syllable_chars(&syl.text, p);
                     if !done.is_empty() {
-                        spans.push(span(done.to_string()).color(lit_col).size(font_px));
+                        spans.push(
+                            span(done.to_string())
+                                .font(FONT_BOLD)
+                                .color(lit_col)
+                                .size(font_px),
+                        );
                     }
                     if !cur.is_empty() {
                         spans.push(
                             span(cur.to_string())
-                                .color(lerp_color(unlit, lit_col, frac))
-                                .size(font_px + 1.0),
+                                .font(FONT_BOLD)
+                                .color(lerp_color(unlit, active_char_col, frac))
+                                .size(if glow { font_px + 2.0 } else { font_px }),
                         );
                     }
                     if !rest.is_empty() {
-                        spans.push(span(rest.to_string()).color(unlit).size(font_px));
+                        spans.push(
+                            span(rest.to_string())
+                                .font(FONT_BOLD)
+                                .color(unlit)
+                                .size(font_px),
+                        );
                     }
                 } else {
                     let col_word = if p >= 0.99 {
                         lit_col
                     } else if p > 0.01 {
-                        lerp_color(c.text_primary, lit_col, 0.72)
+                        lerp_color(unlit, active_char_col, 0.80)
                     } else {
                         unlit
                     };
-                    spans.push(span(syl.text.clone()).color(col_word).size(font_px));
+                    spans.push(
+                        span(syl.text.clone())
+                            .font(FONT_BOLD)
+                            .color(col_word)
+                            .size(font_px),
+                    );
                 }
 
                 let needs_space = s_idx + 1 < n_syl
@@ -5749,14 +7050,24 @@ impl LastWaveApp {
                         .text
                         .starts_with(char::is_whitespace);
                 if needs_space {
-                    spans.push(span(" ").size(font_px).color(unlit));
+                    spans.push(span(" ").font(FONT_BOLD).size(font_px).color(unlit));
                 }
             }
             rich_text::<Message, _, _>(spans).align_x(h_align).into()
         } else {
+            let line_col = if is_active && self.prefs.lw_lyrics_glow {
+                lerp_color(Color::WHITE, c.accent, 0.30)
+            } else {
+                base_col
+            };
             uni_text(line.text.clone())
                 .size(font_px)
-                .color(base_col)
+                .font(if is_active || font_px >= 20.0 {
+                    FONT_BOLD
+                } else {
+                    FONT_MEDIUM
+                })
+                .color(line_col)
                 .align_x(h_align)
                 .into()
         }
@@ -6057,20 +7368,55 @@ impl LastWaveApp {
         let mut col = Column::new().spacing(10);
         col = col.push(
             row![
-                text("Queue").size(18).color(c.text_primary),
+                text("Queue").size(18).font(FONT_BOLD).color(c.text_primary),
                 horizontal_space(),
+                button(text("+ Save").size(11).font(FONT_MEDIUM))
+                    .padding([4, 9])
+                    .on_press_maybe((!self.snap.queue.is_empty()).then_some(Message::SaveQueueAsPlaylist))
+                    .style(chip_button_style(c, false)),
                 close_icon_btn(c, Message::ToggleQueue),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         );
 
+        if let Some((cleared, at)) = &self.queue_undo_cleared {
+            let rem = 8usize.saturating_sub(at.elapsed().as_secs() as usize);
+            col = col.push(
+                container(
+                    row![
+                        text(format!("Cleared {} tracks", cleared.len()))
+                            .size(11)
+                            .font(FONT_MEDIUM)
+                            .color(c.text_primary),
+                        horizontal_space(),
+                        button(text(format!("Undo ({rem}s)")).size(11).font(FONT_BOLD))
+                            .padding([4, 10])
+                            .on_press(Message::UndoClearQueue)
+                            .style(pill_button_style(c, true)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(move |_| box_style(
+                    Color { a: 0.14, ..c.accent },
+                    Color { a: 0.35, ..c.accent },
+                    10.0,
+                )),
+            );
+        }
+
         if self.snap.queue.is_empty() {
             col = col.push(
                 container(
                     column![
                         ui_icon(IconKind::QueueList, 28.0, c.text_tertiary),
-                        text("Your queue is empty").size(14).color(c.text_primary),
+                        text("Your queue is empty")
+                            .size(14)
+                            .font(FONT_BOLD)
+                            .color(c.text_primary),
                         text("Play a track or pick Play Next / Add to Queue.")
                             .size(12)
                             .color(c.text_secondary),
@@ -6095,7 +7441,19 @@ impl LastWaveApp {
         }
 
         if let Some(cur) = &self.snap.current {
-            col = col.push(text("NOW PLAYING").size(10).color(c.text_tertiary));
+            col = col.push(text("NOW PLAYING").size(10).font(FONT_BOLD).color(c.text_tertiary));
+            let active_ind: Element<'_, Message> = if self.snap.is_playing && self.prefs.lw_animations_enabled {
+                Canvas::new(PlayingBarsCanvas {
+                    phase: self.anim_phase,
+                    vu_level: self.snap.vu_level,
+                    color: c.accent,
+                })
+                .width(Length::Fixed(16.0))
+                .height(Length::Fixed(13.0))
+                .into()
+            } else {
+                ui_icon(IconKind::MusicNote, 13.0, c.accent)
+            };
             col = col.push(
                 container(
                     row![
@@ -6103,6 +7461,7 @@ impl LastWaveApp {
                         column![
                             uni_text(&cur.title)
                                 .size(13)
+                                .font(FONT_BOLD)
                                 .color(c.accent)
                                 .wrapping(Wrapping::None),
                             uni_text(&cur.artist)
@@ -6113,12 +7472,12 @@ impl LastWaveApp {
                         .spacing(2)
                         .width(Length::Fill)
                         .clip(true),
-                        ui_icon(IconKind::MusicNote, 13.0, c.accent),
+                        active_ind,
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
                 )
-                .padding([6, 8])
+                .padding([7, 9])
                 .width(Length::Fill)
                 .style(panel_style(c, c.surface_raised, 10.0)),
             );
@@ -6137,6 +7496,7 @@ impl LastWaveApp {
             row![
                 text(format!("UP NEXT · {}", upcoming.len()))
                     .size(10)
+                    .font(FONT_BOLD)
                     .color(c.text_tertiary),
                 horizontal_space(),
                 button(text(if locked { "Unlock" } else { "Lock" }).size(11))
@@ -6156,6 +7516,36 @@ impl LastWaveApp {
             .align_y(Alignment::Center),
         );
 
+        if upcoming.len() > 2 || !self.queue_filter.is_empty() {
+            col = col.push(
+                text_input("Filter up next...", &self.queue_filter)
+                    .on_input(Message::QueueFilterChanged)
+                    .padding([6, 10])
+                    .size(12)
+                    .style(input_style(c))
+                    .width(Length::Fill),
+            );
+        }
+
+        let filter_q = self.queue_filter.trim().to_ascii_lowercase();
+        let filtered_upcoming: Vec<(usize, usize)> = upcoming
+            .iter()
+            .enumerate()
+            .filter_map(|(up_pos, &idx)| {
+                let t = self.snap.queue.get(idx)?;
+                if filter_q.is_empty()
+                    || t.title.to_ascii_lowercase().contains(&filter_q)
+                    || t.artist.to_ascii_lowercase().contains(&filter_q)
+                    || t.album.to_ascii_lowercase().contains(&filter_q)
+                {
+                    Some((up_pos, idx))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let flash_alpha = self.queue_flash_alpha();
         let mut list_col = Column::new().spacing(4);
         if upcoming.is_empty() {
             list_col = list_col.push(
@@ -6168,14 +7558,25 @@ impl LastWaveApp {
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
             );
+        } else if filtered_upcoming.is_empty() {
+            list_col = list_col.push(
+                container(
+                    text("No queued tracks match your filter.")
+                        .size(12)
+                        .color(c.text_tertiary),
+                )
+                .padding([20, 8])
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            );
         } else {
             let up_len = upcoming.len();
-            for (up_pos, &idx) in upcoming.iter().take(100).enumerate() {
+            for (rank, &(up_pos, idx)) in filtered_upcoming.iter().take(100).enumerate() {
                 let Some(t) = self.snap.queue.get(idx) else {
                     continue;
                 };
                 let mut row_el = Row::new().spacing(4).align_y(Alignment::Center);
-                if !locked {
+                if !locked && filter_q.is_empty() {
                     let up_btn = button(text("▲").size(9).color(if up_pos > 0 {
                         c.text_secondary
                     } else {
@@ -6206,6 +7607,7 @@ impl LastWaveApp {
                         column![
                             uni_text(&t.title)
                                 .size(12)
+                                .font(FONT_MEDIUM)
                                 .color(c.text_primary)
                                 .wrapping(Wrapping::None),
                             uni_text(&t.artist)
@@ -6234,14 +7636,34 @@ impl LastWaveApp {
                             .style(ghost_button_style(c, false)),
                     );
                 }
+                let row_node: Element<'_, Message> = if flash_alpha > 0.02 && rank == 0 {
+                    container(row_el)
+                        .width(Length::Fill)
+                        .style(move |_| {
+                            box_style(
+                                Color {
+                                    a: flash_alpha * 0.18,
+                                    ..c.accent
+                                },
+                                Color {
+                                    a: flash_alpha * 0.40,
+                                    ..c.accent
+                                },
+                                8.0,
+                            )
+                        })
+                        .into()
+                } else {
+                    row_el.into()
+                };
                 list_col = list_col.push(
-                    mouse_area(row_el)
+                    mouse_area(row_node)
                         .on_right_press(Message::OpenTrackMenu(Arc::clone(&self.snap_queue), idx)),
                 );
             }
-            if up_len > 100 {
+            if filtered_upcoming.len() > 100 {
                 list_col = list_col.push(
-                    text(format!("... +{} more queued tracks", up_len - 100))
+                    text(format!("... +{} more queued tracks", filtered_upcoming.len() - 100))
                         .size(11)
                         .color(c.text_tertiary),
                 );
@@ -6344,7 +7766,7 @@ impl LastWaveApp {
             if lyr.is_instrumental {
                 col = col.push(text("Instrumental").size(16).color(c.text_secondary));
             } else if lyr.is_synced {
-                let pos_ms = self.snap.position_ms as i64;
+                let pos_ms = self.effective_lyrics_pos_ms();
                 let active_idx = lyr.active_line_index(pos_ms);
                 for stanza in &self.lyrics_stanzas {
                     for group in &stanza.groups {
@@ -6413,6 +7835,27 @@ impl LastWaveApp {
     }
 
     fn view_player_dock(&self, c: UiColors) -> Element<'_, Message> {
+        let mini = self.prefs.lw_mini_style;
+        let is_compact = mini == MiniPlayerStyle::Compact;
+        let art_px = if is_compact { 38.0 } else { 50.0 };
+        let play_circle_px = if is_compact { 32.0 } else { 38.0 };
+
+        let active_lyric_snippet = if mini == MiniPlayerStyle::Lyrics {
+            self.lyrics.as_ref().and_then(|lyr| {
+                if !lyr.is_synced {
+                    return None;
+                }
+                let pos_ms = self.effective_lyrics_pos_ms();
+                let idx = lyr.active_line_index(pos_ms)?;
+                lyr.lines
+                    .get(idx)
+                    .map(|l| l.text.trim().to_string())
+                    .filter(|t| !t.is_empty())
+            })
+        } else {
+            None
+        };
+
         let left: Element<'_, Message> = if let Some(track) = &self.snap.current {
             let liked = self.is_liked(track);
             let menu_idx = if self.snap.queue.is_empty() {
@@ -6440,7 +7883,7 @@ impl LastWaveApp {
                 "Open Artist Page",
                 tooltip::Position::Top,
             ));
-            if !track.album.is_empty() {
+            if !track.album.is_empty() && active_lyric_snippet.is_none() {
                 subtitle_links = subtitle_links.push(text("·").size(11).color(c.text_tertiary));
                 subtitle_links = subtitle_links.push(with_shortcut_tip(
                     c,
@@ -6458,31 +7901,56 @@ impl LastWaveApp {
                 ));
             }
 
+            let mut meta_col = column![
+                button(
+                    uni_text(&track.title)
+                        .size(if is_compact { 12 } else { 13 })
+                        .color(c.text_primary)
+                        .wrapping(Wrapping::None),
+                )
+                .padding([1, 2])
+                .on_press(toggle_np_msg.clone())
+                .style(ghost_button_style(c, false)),
+                subtitle_links,
+            ]
+            .spacing(1)
+            .max_width(if mini == MiniPlayerStyle::Lyrics { 245.0 } else { 210.0 })
+            .clip(true);
+            if let Some(lyric_txt) = active_lyric_snippet {
+                meta_col = meta_col.push(
+                    uni_text(lyric_txt)
+                        .size(11)
+                        .color(c.accent)
+                        .wrapping(Wrapping::None),
+                );
+            }
+
+            let dock_bars: Element<'_, Message> =
+                if self.snap.is_playing && self.prefs.lw_animations_enabled {
+                    Canvas::new(PlayingBarsCanvas {
+                        phase: self.anim_phase,
+                        vu_level: self.snap.vu_level,
+                        color: c.accent,
+                    })
+                    .width(Length::Fixed(16.0))
+                    .height(Length::Fixed(12.0))
+                    .into()
+                } else {
+                    Space::with_width(0).into()
+                };
+
             row![
                 with_shortcut_tip(
                     c,
-                    button(self.artwork_widget(c, &track.artwork_url, 50.0))
+                    button(self.artwork_widget(c, &track.artwork_url, art_px))
                         .padding(0)
-                        .on_press(toggle_np_msg.clone())
+                        .on_press(toggle_np_msg)
                         .style(ghost_button_style(c, false)),
                     "Toggle Now Playing (F11)",
                     tooltip::Position::Top,
                 ),
-                column![
-                    button(
-                        uni_text(&track.title)
-                            .size(13)
-                            .color(c.text_primary)
-                            .wrapping(Wrapping::None),
-                    )
-                    .padding([1, 2])
-                    .on_press(toggle_np_msg)
-                    .style(ghost_button_style(c, false)),
-                    subtitle_links,
-                ]
-                .spacing(1)
-                .max_width(210.0)
-                .clip(true),
+                meta_col,
+                dock_bars,
                 with_shortcut_tip(
                     c,
                     button(ui_icon(
@@ -6508,7 +7976,7 @@ impl LastWaveApp {
                     ))
                     .style(ghost_button_style(c, false)),
             ]
-            .spacing(2)
+            .spacing(4)
             .align_y(Alignment::Center)
             .into()
         } else {
@@ -6539,9 +8007,9 @@ impl LastWaveApp {
         let play_circle = with_shortcut_tip(
             c,
             button(
-                container(ui_icon(play_icon, 16.0, play_fg))
-                    .width(Length::Fixed(38.0))
-                    .height(Length::Fixed(38.0))
+                container(ui_icon(play_icon, if is_compact { 14.0 } else { 16.0 }, play_fg))
+                    .width(Length::Fixed(play_circle_px))
+                    .height(Length::Fixed(play_circle_px))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
             )
@@ -6795,12 +8263,35 @@ impl LastWaveApp {
         .spacing(12)
         .align_y(Alignment::Center);
 
-        container(dock_row)
+        let (dock_h, dock_pad) = match mini {
+            MiniPlayerStyle::Compact => (70.0, [6, 14]),
+            MiniPlayerStyle::Card => (92.0, [12, 22]),
+            _ => (86.0, [10, 18]),
+        };
+
+        let styled = container(dock_row)
             .width(Length::Fill)
-            .height(Length::Fixed(86.0))
-            .padding([10, 18])
-            .style(dock_style(c))
-            .into()
+            .height(Length::Fixed(dock_h))
+            .padding(dock_pad);
+
+        match mini {
+            MiniPlayerStyle::Ambient => styled
+                .style(move |_| {
+                    let tint = lerp_color(c.dock_bg, c.accent, 0.14);
+                    let border = Color { a: 0.42, ..c.accent };
+                    box_style(tint, border, 16.0)
+                })
+                .into(),
+            MiniPlayerStyle::Card => styled
+                .style(move |_| {
+                    let mut st = dock_style(c)(&iced::Theme::Dark);
+                    st.border.radius = 18.0.into();
+                    st.border.width = 1.2;
+                    st
+                })
+                .into(),
+            _ => styled.style(dock_style(c)).into(),
+        }
     }
 
     fn view_command_palette(&self, c: UiColors) -> Element<'_, Message> {
@@ -7018,6 +8509,23 @@ impl LastWaveApp {
             .on_press(Message::CloseTrackMenu)
             .on_right_press(Message::CloseTrackMenu)
             .into()
+    }
+}
+
+fn format_collection_duration(tracks: &[PlayableTrack]) -> String {
+    let total_ms: u64 = tracks.iter().map(|t| t.duration_ms).sum();
+    let total_min = total_ms / 60_000;
+    if total_min == 0 {
+        return String::new();
+    }
+    let hr = total_min / 60;
+    let rem = total_min % 60;
+    if hr > 0 && rem > 0 {
+        format!("{hr} hr {rem} min")
+    } else if hr > 0 {
+        format!("{hr} hr")
+    } else {
+        format!("{rem} min")
     }
 }
 

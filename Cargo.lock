@@ -2127,6 +2127,8 @@ name = "lastwave-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "directories",
+ "hex",
  "iced",
  "image",
  "lastwave-audio",
@@ -2137,6 +2139,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha1",
  "system-mimalloc",
  "tokio",
  "tracing",
