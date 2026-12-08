@@ -44,6 +44,31 @@ pub enum MiniPlayerStyle {
     Lyrics,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeFeedMode {
+    #[default]
+    Blended,
+    Spotify,
+    Local,
+}
+
+impl HomeFeedMode {
+    pub const ALL: &'static [HomeFeedMode] = &[
+        HomeFeedMode::Blended,
+        HomeFeedMode::Spotify,
+        HomeFeedMode::Local,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HomeFeedMode::Blended => "Blended",
+            HomeFeedMode::Spotify => "Spotify Home",
+            HomeFeedMode::Local => "Local & Mixes",
+        }
+    }
+}
+
 /// Persistent preferences mirroring `LastWave-Desktop` `lw_*` keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -55,6 +80,7 @@ pub struct Prefs {
     pub lw_guest_mode: bool,
 
     pub lw_prefer_lossless_streaming: bool,
+    pub lw_jiosaavn_enabled: bool,
     pub lw_lossless_quality: i32,
     pub lw_download_quality: i32,
     pub lw_addon_urls: Vec<String>,
@@ -124,6 +150,10 @@ pub struct Prefs {
     pub lw_spotify_otp_secret: String,
     pub lw_spotify_device_id: String,
 
+    pub lw_home_feed_mode: HomeFeedMode,
+    pub lw_home_show_quick_picks: bool,
+    pub lw_home_include_yt: bool,
+
     pub lw_lb_token: String,
     pub lw_lb_user: String,
     pub lw_lb_server: String,
@@ -141,6 +171,7 @@ impl Default for Prefs {
             lw_username: String::new(),
             lw_guest_mode: true,
             lw_prefer_lossless_streaming: true,
+            lw_jiosaavn_enabled: true,
             lw_lossless_quality: AudioQualityTier::MaxHiRes.code(),
             lw_download_quality: AudioQualityTier::MaxHiRes.code(),
             lw_addon_urls: Vec::new(),
@@ -201,6 +232,9 @@ impl Default for Prefs {
             lw_spotify_sp_dc: String::new(),
             lw_spotify_otp_secret: String::new(),
             lw_spotify_device_id: String::new(),
+            lw_home_feed_mode: HomeFeedMode::Blended,
+            lw_home_show_quick_picks: true,
+            lw_home_include_yt: false,
             lw_lb_token: String::new(),
             lw_lb_user: String::new(),
             lw_lb_server: String::new(),

@@ -28,6 +28,8 @@ const CLIENT_TOKEN_URL: &str = "https://clienttoken.spotify.com/v1/clienttoken";
 const SERVER_TIME_URL: &str = "https://open.spotify.com/api/server-time";
 const SESSION_TOKEN_URL: &str = "https://open.spotify.com/api/token";
 const PATHFINDER_V1_URL: &str = "https://api-partner.spotify.com/pathfinder/v1/query";
+const PATHFINDER_V2_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
+const HOME_OPERATION: &str = "home";
 
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
     (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
@@ -111,6 +113,21 @@ pub struct SpotifyPlaylistContent {
     pub owner: String,
     pub artwork_url: String,
     pub tracks: Vec<SpotifyTrackRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotifyHomeItem {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub artwork_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotifyHomeSection {
+    pub title: String,
+    pub items: Vec<SpotifyHomeItem>,
 }
 
 impl SpotifyPlaylistContent {
@@ -506,7 +523,8 @@ impl SpotifyAuth {
             if stop_when_ready && !secrets.is_empty() {
                 let g = self.cache.lock();
                 let has_core_hashes = g.live_hashes.contains_key("fetchPlaylist")
-                    && g.live_hashes.contains_key("libraryV3");
+                    && g.live_hashes.contains_key("libraryV3")
+                    && g.live_hashes.contains_key(HOME_OPERATION);
                 if has_core_hashes {
                     break;
                 }
@@ -832,8 +850,8 @@ impl SpotifyAuth {
                 return h;
             }
         }
-        if force_refresh {
-            let _ = self.scan_player_bundles(8, false).await;
+        if force_refresh || known_default.is_empty() {
+            let _ = self.scan_player_bundles(12, false).await;
             if let Some(h) = self.cache.lock().live_hashes.get(operation).cloned() {
                 return h;
             }
@@ -925,6 +943,55 @@ impl SpotifyWebApi {
             anyhow::bail!("Spotify Pathfinder {operation} failed (HTTP {status}).");
         }
         anyhow::bail!("Spotify Pathfinder query failed for {operation}")
+    }
+
+    async fn pathfinder_post_query(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+        operation: &str,
+        known_hash: &str,
+        variables: &Value,
+    ) -> Result<Value> {
+        let (personal, _) = self.auth.personal_token(sp_dc, remembered_secret).await?;
+        let client_tok = self.auth.client_token(device_id).await;
+        let hash = self.auth.query_hash(operation, known_hash, false).await;
+        if hash.is_empty() {
+            anyhow::bail!("No Pathfinder hash available for {operation}");
+        }
+        let body = json!({
+            "operationName": operation,
+            "variables": variables,
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": hash
+                }
+            }
+        });
+        let mut req = self
+            .auth
+            .http
+            .post(PATHFINDER_V2_URL)
+            .header("Authorization", format!("Bearer {personal}"))
+            .header("User-Agent", WEB_UA)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .json(&body);
+        if let Some(ref ct) = client_tok {
+            req = req.header("Client-Token", ct);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("Spotify Pathfinder POST {operation} failed (HTTP {status}).");
+        }
+        let json: Value = resp.json().await?;
+        if let Some(errs) = json.get("errors") {
+            anyhow::bail!("Spotify Pathfinder POST {operation} GraphQL error: {errs}");
+        }
+        Ok(json)
     }
 
     /// Executes a public-capable Pathfinder query (uses personal `sp_dc` token when signed in,
@@ -1429,6 +1496,191 @@ impl SpotifyWebApi {
         drop(content);
         import_playlist_page(innertube, db, page).await
     }
+
+    /// Fetches personalized Spotify Home sections (`Made For You`, `Daily Mix`, `Discover Weekly`,
+    /// `Your top mixes`, `Jump back in`, etc.) using the user's `sp_dc` cookie via Pathfinder.
+    pub async fn home(
+        &self,
+        sp_dc: &str,
+        remembered_secret: &str,
+        device_id: &str,
+    ) -> Result<Vec<SpotifyHomeSection>> {
+        let sp_t = device_id.replace('-', "");
+        let vars = json!({
+            "homeEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+            "timeZone": detect_local_iana_timezone(),
+            "sp_t": sp_t,
+            "facet": "",
+            "sectionItemsLimit": 12,
+        });
+        let root = match self
+            .pathfinder_query(
+                sp_dc,
+                remembered_secret,
+                device_id,
+                HOME_OPERATION,
+                "",
+                &vars,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                self.pathfinder_post_query(
+                    sp_dc,
+                    remembered_secret,
+                    device_id,
+                    HOME_OPERATION,
+                    "",
+                    &vars,
+                )
+                .await?
+            }
+        };
+        Ok(parse_spotify_home(&root))
+    }
+}
+
+fn detect_local_iana_timezone() -> String {
+    if let Ok(tz) = std::env::var("TZ") {
+        let cleaned = tz.trim().trim_start_matches(':');
+        if !cleaned.is_empty() && cleaned.contains('/') {
+            return cleaned.to_string();
+        }
+    }
+    if let Ok(target) = std::fs::read_link("/etc/localtime") {
+        let s = target.to_string_lossy();
+        if let Some(idx) = s.find("zoneinfo/") {
+            let zone = &s[idx + "zoneinfo/".len()..];
+            if !zone.is_empty() {
+                return zone.to_string();
+            }
+        }
+    }
+    "UTC".to_string()
+}
+
+pub fn parse_spotify_home(root: &Value) -> Vec<SpotifyHomeSection> {
+    let Some(sections) = root
+        .pointer("/data/home/sectionContainer/sections/items")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, (String, Vec<SpotifyHomeItem>, HashSet<String>)> =
+        HashMap::new();
+
+    for s in sections {
+        let raw_title = s
+            .pointer("/data/title/transformedLabel")
+            .or_else(|| s.pointer("/data/title/text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let title = if raw_title.is_empty() {
+            "Made for you".to_string()
+        } else {
+            raw_title.to_string()
+        };
+        let key = title.to_lowercase();
+
+        let Some(items) = s.pointer("/sectionItems/items").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut cards = Vec::new();
+        for it in items {
+            if let Some(card) = parse_spotify_home_item(it.pointer("/content/data")) {
+                cards.push(card);
+            }
+        }
+        if cards.is_empty() {
+            continue;
+        }
+
+        if !grouped.contains_key(&key) {
+            order.push(key.clone());
+            grouped.insert(key.clone(), (title, Vec::new(), HashSet::new()));
+        }
+        let entry = grouped.get_mut(&key).unwrap();
+        for card in cards {
+            let card_key = format!("{}:{}", card.kind, card.id);
+            if entry.2.insert(card_key) {
+                entry.1.push(card);
+            }
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|k| grouped.remove(&k))
+        .filter(|(_, items, _)| !items.is_empty())
+        .map(|(title, items, _)| SpotifyHomeSection { title, items })
+        .collect()
+}
+
+fn parse_spotify_home_item(data: Option<&Value>) -> Option<SpotifyHomeItem> {
+    let data = data?;
+    let uri = data.get("uri").and_then(Value::as_str).unwrap_or("");
+    let mut parts = uri.split(':');
+    if parts.next() != Some("spotify") {
+        return None;
+    }
+    let kind = parts.next()?;
+    let id = parts.next()?.trim().to_string();
+    if id.is_empty() || parts.next().is_some() {
+        return None;
+    }
+
+    let name = data
+        .get("name")
+        .or_else(|| data.pointer("/profile/name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
+
+    match kind {
+        "playlist" => Some(SpotifyHomeItem {
+            kind: kind.to_string(),
+            id,
+            name,
+            subtitle: data
+                .pointer("/ownerV2/data/name")
+                .and_then(Value::as_str)
+                .unwrap_or("Playlist")
+                .trim()
+                .to_string(),
+            artwork_url: first_spotify_image(data.get("images")),
+        }),
+        "album" => {
+            let subtitle = data
+                .pointer("/artists/items/0/profile/name")
+                .and_then(Value::as_str)
+                .unwrap_or("Album")
+                .trim()
+                .to_string();
+            Some(SpotifyHomeItem {
+                kind: kind.to_string(),
+                id,
+                name,
+                subtitle,
+                artwork_url: first_spotify_source(data.pointer("/coverArt/sources")),
+            })
+        }
+        "artist" => Some(SpotifyHomeItem {
+            kind: kind.to_string(),
+            id,
+            name,
+            subtitle: "Artist".to_string(),
+            artwork_url: first_spotify_source(data.pointer("/visuals/avatarImage/sources")),
+        }),
+        _ => None,
+    }
 }
 
 fn first_spotify_image(val: Option<&Value>) -> String {
@@ -1629,5 +1881,66 @@ mod tests {
 
         let radio = json!({ "mediaItems": [{ "uri": "spotify:playlist:37i9dQZF1E8abc" }] });
         assert_eq!(song_radio_playlist_id(&radio).as_deref(), Some("37i9dQZF1E8abc"));
+    }
+
+    #[test]
+    fn parses_spotify_home_sections_for_playlists_albums_and_artists() {
+        let sample = json!({
+            "data": {
+                "home": {
+                    "sectionContainer": {
+                        "sections": {
+                            "items": [
+                                {
+                                    "data": { "title": { "transformedLabel": "Made For elyxified" } },
+                                    "sectionItems": {
+                                        "items": [
+                                            {
+                                                "content": {
+                                                    "data": {
+                                                        "uri": "spotify:playlist:37i9dQZEVXcDailyMix1",
+                                                        "name": "Daily Mix 01",
+                                                        "ownerV2": { "data": { "name": "Made for you" } },
+                                                        "images": { "items": [{ "sources": [{ "url": "https://i.scdn.co/image/dm1" }] }] }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "content": {
+                                                    "data": {
+                                                        "uri": "spotify:album:4aawyAB9vmqN3uQ7FjRGTy",
+                                                        "name": "Global",
+                                                        "artists": { "items": [{ "profile": { "name": "Pitbull" } }] },
+                                                        "coverArt": { "sources": [{ "url": "https://i.scdn.co/image/alb1" }] }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "content": {
+                                                    "data": {
+                                                        "uri": "spotify:artist:1uNFoZAHBGtllmzznpCI3s",
+                                                        "profile": { "name": "Justin Bieber" },
+                                                        "visuals": { "avatarImage": { "sources": [{ "url": "https://i.scdn.co/image/art1" }] } }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let sections = parse_spotify_home(&sample);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].title, "Made For elyxified");
+        assert_eq!(sections[0].items.len(), 3);
+        assert_eq!(sections[0].items[0].kind, "playlist");
+        assert_eq!(sections[0].items[1].kind, "album");
+        assert_eq!(sections[0].items[1].subtitle, "Pitbull");
+        assert_eq!(sections[0].items[2].kind, "artist");
+        assert_eq!(sections[0].items[2].name, "Justin Bieber");
     }
 }

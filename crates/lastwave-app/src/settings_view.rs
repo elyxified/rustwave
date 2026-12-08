@@ -1,13 +1,12 @@
 use iced::widget::{
-    Column, Row, Space, button, column, container, horizontal_space, mouse_area, pick_list, row,
-    scrollable, slider, text, text_input, toggler,
+    Column, Row, Space, button, column, container, horizontal_space, image as iced_image,
+    mouse_area, pick_list, row, scrollable, slider, text, text_input, toggler,
 };
 use iced::{Alignment, Color, Element, Length};
 
 use lastwave_core::{
-    AppDatabase, AudioQualityTier, MiniPlayerStyle, NowPlayingStyle, SettingsSection, ThemeVariant,
-    UiVibe,
-    hex_label,
+    AppDatabase, AudioQualityTier, HomeFeedMode, MiniPlayerStyle, NowPlayingStyle, SettingsSection,
+    ThemeVariant, UiVibe, hex_label,
 };
 use lastwave_services::{LyricsProviderId, normalize_lb_server};
 
@@ -1066,6 +1065,48 @@ impl LastWaveApp {
                     .spacing(12)
                     .into(),
                 ));
+
+                let mut home_mode_row = row![].spacing(8);
+                for mode in HomeFeedMode::ALL {
+                    home_mode_row = home_mode_row.push(
+                        button(text(mode.label()).size(11))
+                            .padding([6, 12])
+                            .style(pill_button_style(c, self.prefs.lw_home_feed_mode == *mode))
+                            .on_press(Message::SelectHomeFeedMode(*mode)),
+                    );
+                }
+
+                col = col.push(setting_card(
+                    c,
+                    "Home Feed & Discovery",
+                    "Choose Spotify Home (sp_dc cookie), local quick-picks, and YouTube shelves",
+                    column![
+                        row![
+                            text("Home source")
+                                .size(12)
+                                .color(c.text_secondary)
+                                .width(Length::Fixed(145.0)),
+                            home_mode_row,
+                        ]
+                        .align_y(Alignment::Center),
+                        toggle_row(
+                            c,
+                            "Show Quick-Picks shortcuts grid",
+                            "Displays Liked Songs, saved playlists, and recent tracks at the top of Home.",
+                            self.prefs.lw_home_show_quick_picks,
+                            Message::ToggleHomeQuickPicks,
+                        ),
+                        toggle_row(
+                            c,
+                            "Include YouTube Music discovery shelves",
+                            "Appends anonymous YTM Home shelves beneath your personal feed.",
+                            self.prefs.lw_home_include_yt,
+                            Message::ToggleHomeIncludeYt,
+                        ),
+                    ]
+                    .spacing(12)
+                    .into(),
+                ));
             }
             SettingsSection::LastFm => {
                 col = col.push(setting_card(
@@ -1344,7 +1385,7 @@ impl LastWaveApp {
                         toggle_row(
                             c,
                             "Discord Rich Presence",
-                            "Broadcasts current track, artist, and album artwork to local Discord client.",
+                            "Broadcasts active track, artwork, and Listen Together / Get RustWave buttons to Discord.",
                             self.prefs.lw_discord_rpc_enabled,
                             Message::ToggleDiscordRpc,
                         ),
@@ -1380,9 +1421,16 @@ impl LastWaveApp {
                         toggle_row(
                             c,
                             "Prefer lossless addons when configured",
-                            "Queries custom BYOS FLAC/Hi-Res addon servers before falling back to InnerTube AAC.",
+                            "Queries custom BYOS FLAC/Hi-Res addon servers before falling back to JioSaavn / YouTube.",
                             self.prefs.lw_prefer_lossless_streaming,
                             Message::TogglePreferLossless,
+                        ),
+                        toggle_row(
+                            c,
+                            "JioSaavn 320 kbps source",
+                            "Streams matched tracks in crisp 320 kbps AAC/MP3 from JioSaavn (96 kbps in Data Saver).",
+                            self.prefs.lw_jiosaavn_enabled,
+                            Message::ToggleJioSaavn,
                         ),
                         tier_row.wrap(),
                     ]
@@ -1458,6 +1506,20 @@ impl LastWaveApp {
                     "RustWave · Pure Rust Fork of LastWave",
                     "Unofficial pure-Rust fork of Clash-Projects/LastWave-Desktop (github.com/elyxified/rustwave)",
                     column![
+                        row![
+                            iced_image(self.app_logo_handle.clone())
+                                .width(Length::Fixed(48.0))
+                                .height(Length::Fixed(48.0)),
+                            column![
+                                text("RustWave").size(16).color(c.text_primary),
+                                text("Pure-Rust Linux Desktop Client · @elyxified")
+                                    .size(12)
+                                    .color(c.text_secondary),
+                            ]
+                            .spacing(3),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
                         text("GUI Framework: iced 0.13 (Hardware-accelerated Vulkan/OpenGL/Wayland & X11)")
                             .size(12)
                             .color(c.text_primary),

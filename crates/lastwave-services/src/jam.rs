@@ -162,6 +162,10 @@ pub enum JamRemote {
         position_ms: i64,
         server_time_ms: i64,
     },
+    Queue {
+        queue: Vec<JamTrack>,
+        from_user_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -647,6 +651,8 @@ impl JamClient {
 
             let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
             ping_interval.tick().await;
+            let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut handshake_armed = true;
             let mut pending_web = pending_web_guests;
             let mut frag_buf: Option<Vec<u8>> = None;
 
@@ -662,6 +668,17 @@ impl JamClient {
                             }
                             Some(OutMsg::Close) | None => {
                                 let _ = write_ws_frame(&mut writer, 0x8, &[]).await;
+                                break;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(handshake_deadline), if handshake_armed => {
+                        handshake_armed = false;
+                        if gen_ref.load(Ordering::SeqCst) == my_gen {
+                            let mut s = state.lock();
+                            if s.phase == JamPhase::Connecting {
+                                s.phase = JamPhase::Error;
+                                s.error = "Timed out waiting for Jam room response".into();
                                 break;
                             }
                         }
@@ -685,6 +702,9 @@ impl JamClient {
                                                     &remote_q,
                                                     &mut pending_web,
                                                 );
+                                                if state.lock().phase != JamPhase::Connecting {
+                                                    handshake_armed = false;
+                                                }
                                                 if let Some(msg) = follow {
                                                     let _ = write_ws_frame(&mut writer, 0x1, msg.as_bytes()).await;
                                                 }
@@ -704,6 +724,9 @@ impl JamClient {
                                                         &remote_q,
                                                         &mut pending_web,
                                                     );
+                                                    if state.lock().phase != JamPhase::Connecting {
+                                                        handshake_armed = false;
+                                                    }
                                                     if let Some(msg) = follow {
                                                         let _ = write_ws_frame(&mut writer, 0x1, msg.as_bytes()).await;
                                                     }
@@ -932,9 +955,53 @@ fn handle_server_message(
             s.cooldown_until_ms = val_i64(map.get("retry_at_ms"));
         }
         "queue_updated" => {
+            let tracks = parse_tracks(map.get("queue"));
+            let from_raw = [
+                val_str(map.get("from_user_id")),
+                val_str(map.get("updated_by")),
+                val_str(map.get("user_id")),
+            ]
+            .into_iter()
+            .find(|v| !v.is_empty());
             let mut s = state.lock();
             if s.phase == JamPhase::Active {
-                s.queue = parse_tracks(map.get("queue"));
+                let is_self = from_raw.as_deref() == Some(s.user_id.as_str());
+                s.queue = tracks.clone();
+                drop(s);
+                if !is_self {
+                    remote_q.lock().push_back(JamRemote::Queue {
+                        queue: tracks,
+                        from_user_id: from_raw,
+                    });
+                }
+            }
+        }
+        "queue_add" | "add_to_queue" => {
+            if let Some(t) = map.get("track").filter(|v| v.is_object()).map(JamTrack::from_value)
+                && !t.title.is_empty()
+            {
+                let from_raw = [
+                    val_str(map.get("from_user_id")),
+                    val_str(map.get("updated_by")),
+                    val_str(map.get("user_id")),
+                ]
+                .into_iter()
+                .find(|v| !v.is_empty());
+                let mut s = state.lock();
+                if s.phase == JamPhase::Active {
+                    let is_self = from_raw.as_deref() == Some(s.user_id.as_str());
+                    if s.queue.len() < 5 {
+                        s.queue.push(t);
+                    }
+                    let updated = s.queue.clone();
+                    drop(s);
+                    if !is_self {
+                        remote_q.lock().push_back(JamRemote::Queue {
+                            queue: updated,
+                            from_user_id: from_raw,
+                        });
+                    }
+                }
             }
         }
         "room_mode_changed" => {

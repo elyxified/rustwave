@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/brand/rustwave-banner.jpg" alt="RustWave Banner" width="760" />
+</p>
+
 # RustWave
 
 **RustWave** is an unofficial, **pure-Rust fork and rewrite** of [**LastWave-Desktop**](https://github.com/Clash-Projects/LastWave-Desktop) for Linux — rebuilt from the ground up with zero Electron, zero WebView, and zero `libmpv`.

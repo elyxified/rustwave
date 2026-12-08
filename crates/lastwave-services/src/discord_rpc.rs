@@ -7,8 +7,11 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 pub const LASTWAVE_DISCORD_APP_ID: &str = "1552563991426105414";
+pub const RUSTWAVE_GITHUB_URL: &str = "https://github.com/elyxified/rustwave";
+pub const RUSTWAVE_DEFAULT_JAM_URL: &str = "https://jam.clashgram.org/";
 pub const LASTWAVE_DISCORD_LOGO: &str =
-    "https://raw.githubusercontent.com/Clash-Projects/LastWave-Desktop/main/lastwave-logo.png";
+    "https://raw.githubusercontent.com/elyxified/rustwave/main/assets/brand/rustwave-logo.png?v=2";
+pub const RUSTWAVE_DISCORD_LOGO: &str = LASTWAVE_DISCORD_LOGO;
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -105,19 +108,19 @@ impl DiscordIpcClient {
     }
 
     pub async fn set_playing(&mut self, title: &str, artist: &str, artwork_url: &str) -> bool {
-        self.set_playing_rich(title, artist, "", artwork_url, 0, 0)
+        self.set_playing_rich(title, artist, "", artwork_url, 0, 0, "")
             .await
     }
 
-    pub async fn set_playing_rich(
-        &mut self,
+    pub fn build_activity(
         title: &str,
         artist: &str,
         album: &str,
         artwork_url: &str,
         start_ms: u64,
         end_ms: u64,
-    ) -> bool {
+        jam_url: &str,
+    ) -> Value {
         let details = sanitize_rpc_field(title, "Listening to music");
         let state = sanitize_rpc_field(artist, "Unknown artist");
         let large_text = if album.trim().is_empty() {
@@ -129,26 +132,65 @@ impl DiscordIpcClient {
         {
             artwork_url
         } else {
-            LASTWAVE_DISCORD_LOGO
+            RUSTWAVE_DISCORD_LOGO
+        };
+        let listen_url = {
+            let trimmed = jam_url.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed
+            } else {
+                RUSTWAVE_DEFAULT_JAM_URL
+            }
         };
 
+        let mut activity_name = format!("RustWave · {details}");
+        if activity_name.chars().count() > 120 {
+            activity_name = activity_name.chars().take(120).collect();
+        }
         let mut activity = json!({
             "type": 2,
+            "name": activity_name,
             "details": details,
             "state": state,
+            "instance": true,
             "assets": {
                 "large_image": large_image,
                 "large_text": large_text,
-                "small_image": LASTWAVE_DISCORD_LOGO,
-                "small_text": "RustWave Desktop"
-            }
+                "small_image": RUSTWAVE_DISCORD_LOGO,
+                "small_text": "RustWave"
+            },
+            "buttons": [
+                {
+                    "label": "Listen Together",
+                    "url": listen_url
+                },
+                {
+                    "label": "Get RustWave",
+                    "url": RUSTWAVE_GITHUB_URL
+                }
+            ]
         });
         if start_ms > 0 && end_ms > start_ms {
             activity["timestamps"] = json!({
-                "start": start_ms,
-                "end": end_ms
+                "start": start_ms / 1000,
+                "end": end_ms / 1000
             });
         }
+        activity
+    }
+
+    pub async fn set_playing_rich(
+        &mut self,
+        title: &str,
+        artist: &str,
+        album: &str,
+        artwork_url: &str,
+        start_ms: u64,
+        end_ms: u64,
+        jam_url: &str,
+    ) -> bool {
+        let activity =
+            Self::build_activity(title, artist, album, artwork_url, start_ms, end_ms, jam_url);
 
         let payload = json!({
             "cmd": "SET_ACTIVITY",
@@ -162,10 +204,16 @@ impl DiscordIpcClient {
             return false;
         }
         // Drain ACK frame so socket pipe stays healthy and broken connections surface immediately.
-        matches!(
-            tokio::time::timeout(Duration::from_millis(800), self.read_frame()).await,
-            Ok(Ok(_))
-        )
+        match tokio::time::timeout(Duration::from_millis(800), self.read_frame()).await {
+            Ok(Ok(reply)) => {
+                if reply.get("evt").and_then(Value::as_str) == Some("ERROR") {
+                    eprintln!("Discord RPC SET_ACTIVITY rejected: {}", reply);
+                    return false;
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub async fn clear_activity(&mut self) -> bool {
@@ -223,6 +271,7 @@ struct PresenceDesired {
     artist: String,
     album: String,
     artwork_url: String,
+    jam_url: String,
     position_ms: u64,
     duration_ms: u64,
 }
@@ -244,7 +293,7 @@ impl DiscordPresenceHandle {
         let (tx, mut rx) = watch::channel(PresenceDesired::default());
         tokio::spawn(async move {
             let mut client: Option<DiscordIpcClient> = None;
-            let mut last_sent_sig: Option<(String, String, String)> = None;
+            let mut last_sent_sig: Option<(String, String, String, String)> = None;
             let mut last_sent_epoch_start_ms: u64 = 0;
             let mut pause_clear_deadline: Option<tokio::time::Instant> = None;
             let mut next_connect_retry = tokio::time::Instant::now();
@@ -293,6 +342,7 @@ impl DiscordPresenceHandle {
                             desired.title.clone(),
                             desired.artist.clone(),
                             desired.artwork_url.clone(),
+                            desired.jam_url.clone(),
                         );
                         let seek_drift =
                             (calc_start as i64 - last_sent_epoch_start_ms as i64).abs() > 2500;
@@ -307,6 +357,7 @@ impl DiscordPresenceHandle {
                                     &desired.artwork_url,
                                     calc_start,
                                     calc_end,
+                                    &desired.jam_url,
                                 )
                                 .await;
                             if ok {
@@ -369,6 +420,7 @@ impl DiscordPresenceHandle {
         artist: &str,
         album: &str,
         artwork_url: &str,
+        jam_url: &str,
         position_ms: u64,
         duration_ms: u64,
     ) {
@@ -379,6 +431,7 @@ impl DiscordPresenceHandle {
             artist: artist.to_string(),
             album: album.to_string(),
             artwork_url: artwork_url.to_string(),
+            jam_url: jam_url.to_string(),
             position_ms,
             duration_ms,
         };
@@ -389,6 +442,7 @@ impl DiscordPresenceHandle {
                 || cur.artist != next.artist
                 || cur.album != next.album
                 || cur.artwork_url != next.artwork_url
+                || cur.jam_url != next.jam_url
                 || cur.duration_ms != next.duration_ms;
             let pos_jumped =
                 (cur.position_ms as i64 - next.position_ms as i64).abs() > 2500;
@@ -436,5 +490,28 @@ mod tests {
         let paths = DiscordIpcClient::socket_candidates();
         assert!(paths.iter().any(|p| p.to_string_lossy().contains("com.discordapp.Discord/discord-ipc-0")));
         assert!(paths.iter().any(|p| p.to_string_lossy().contains("snap.discord/discord-ipc-0")));
+    }
+
+    #[test]
+    fn builds_activity_with_rustwave_logo_and_two_buttons() {
+        let act = DiscordIpcClient::build_activity(
+            "Those Eyes",
+            "New West",
+            "",
+            "https://example.com/art.jpg",
+            1000,
+            2000,
+            "https://jam.clashgram.org/?code=ABC123",
+        );
+        assert_eq!(act["assets"]["small_image"], RUSTWAVE_DISCORD_LOGO);
+        assert_eq!(act["assets"]["small_text"], "RustWave");
+        assert_eq!(act["buttons"][0]["label"], "Listen Together");
+        assert_eq!(act["buttons"][0]["url"], "https://jam.clashgram.org/?code=ABC123");
+        assert_eq!(act["buttons"][1]["label"], "Get RustWave");
+        assert_eq!(act["buttons"][1]["url"], RUSTWAVE_GITHUB_URL);
+
+        let fallback = DiscordIpcClient::build_activity("Song", "Artist", "", "", 0, 0, "");
+        assert_eq!(fallback["assets"]["large_image"], RUSTWAVE_DISCORD_LOGO);
+        assert_eq!(fallback["buttons"][0]["url"], RUSTWAVE_DEFAULT_JAM_URL);
     }
 }

@@ -1,6 +1,7 @@
 pub mod addons;
 pub mod discord_rpc;
 pub mod jam;
+pub mod jiosaavn;
 pub mod lastfm;
 pub mod library;
 pub mod listenbrainz;
@@ -13,6 +14,7 @@ pub mod spotify_auth;
 pub use addons::{AddonClient, AddonQuota};
 pub use discord_rpc::{
     DiscordIpcClient, DiscordPresenceHandle, LASTWAVE_DISCORD_APP_ID, LASTWAVE_DISCORD_LOGO,
+    RUSTWAVE_DEFAULT_JAM_URL, RUSTWAVE_DISCORD_LOGO, RUSTWAVE_GITHUB_URL,
 };
 pub use jam::{
     JAM_DEFAULT_SERVER, JAM_MODE_COLLABORATIVE, JAM_MODE_HOST_ONLY, JAM_STATIONS, JamChatLine,
@@ -38,7 +40,7 @@ pub use playlist_import::{
 };
 pub use podcasts::{PodcastEpisode, PodcastFeed, fetch_podcast_feed, parse_podcast_rss};
 pub use spotify_auth::{
-    SpotifyAuth, SpotifyPlaylistContent, SpotifyPlaylistSummary, SpotifySecret,
-    SpotifySessionCheck, SpotifyTrackRow, SpotifyWebApi, clean_sp_dc, generate_otp,
-    new_spotify_device_id,
+    SpotifyAuth, SpotifyHomeItem, SpotifyHomeSection, SpotifyPlaylistContent,
+    SpotifyPlaylistSummary, SpotifySecret, SpotifySessionCheck, SpotifyTrackRow, SpotifyWebApi,
+    clean_sp_dc, generate_otp, new_spotify_device_id,
 };

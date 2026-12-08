@@ -24,5 +24,5 @@ pub use noctalia::{
     NoctaliaLoad, default_noctalia_fallback, detect_noctalia_source, hex_label,
     load_noctalia_palette, load_noctalia_palette_or_default,
 };
-pub use prefs::{MiniPlayerStyle, NowPlayingStyle, Prefs, ThemeVariant, UiVibe};
+pub use prefs::{HomeFeedMode, MiniPlayerStyle, NowPlayingStyle, Prefs, ThemeVariant, UiVibe};
 pub use theme::{WavePalette, WaveRadius, WaveSpacing};

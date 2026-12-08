@@ -13,7 +13,7 @@ use lastwave_audio::{
     enumerate_output_devices,
 };
 use lastwave_core::{
-    AppDatabase, AudioQualityTier, DownloadedTrack, MiniPlayerStyle, NavDestination,
+    AppDatabase, AudioQualityTier, DownloadedTrack, HomeFeedMode, MiniPlayerStyle, NavDestination,
     NoctaliaLoad, NowPlayingStyle, PlayableTrack, Prefs, SettingsSection, ThemeVariant, UiVibe,
     WavePalette, default_noctalia_fallback, detect_noctalia_source, load_noctalia_palette,
     primary_artist_name, shared_http_client,
@@ -27,14 +27,14 @@ use lastwave_innertube::{
     is_disallowed_music_title, is_radio_duplicate,
 };
 use lastwave_services::{
-    AddonClient, DiscordPresenceHandle, ImportedPlaylistReport, JAM_DEFAULT_SERVER, JamClient,
-    JamPhase, JamRemote, JamSnapshot, JamTrack, LastFmClient, ListenBrainzClient,
-    ListenBrainzPlaylistSummary, ListenBrainzRange, ListenBrainzStats, LyricStanza,
-    LyricsProviderId, LyricsRepository, LyricsResult, PodcastFeed, SpotifyAuth,
-    SpotifyPlaylistSummary, SpotifySessionCheck, SpotifyWebApi, SubmitOutcome, assemble_stanzas,
-    clean_lb_token, clean_sp_dc, download_track_to_disk, fetch_podcast_feed,
-    import_playlist_from_link, new_spotify_device_id, normalize_lb_server, scan_local_folders,
-    spawn_mpris_service,
+    AddonClient, DiscordPresenceHandle, ImportedPlaylistReport, JAM_DEFAULT_SERVER,
+    JAM_MODE_COLLABORATIVE, JamClient, JamPhase, JamRemote, JamSnapshot, JamTrack, LastFmClient,
+    ListenBrainzClient, ListenBrainzPlaylistSummary, ListenBrainzRange, ListenBrainzStats,
+    LyricStanza, LyricsProviderId, LyricsRepository, LyricsResult, PodcastFeed, SpotifyAuth,
+    SpotifyHomeItem, SpotifyHomeSection, SpotifyPlaylistSummary, SpotifySessionCheck,
+    SpotifyWebApi, SubmitOutcome, assemble_stanzas, clean_lb_token, clean_sp_dc,
+    download_track_to_disk, fetch_podcast_feed, import_playlist_from_link, jiosaavn,
+    new_spotify_device_id, normalize_lb_server, scan_local_folders, spawn_mpris_service,
 };
 use lastwave_services::mpris::MprisCommand;
 
@@ -182,7 +182,8 @@ impl iced::Executor for LeanTokioExecutor {
     fn new() -> Result<Self, std::io::Error> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(3)
+            .max_blocking_threads(2)
+            .thread_keep_alive(Duration::from_secs(3))
             .thread_stack_size(512 * 1024)
             .thread_name("rw-io")
             .enable_all()
@@ -205,13 +206,14 @@ fn tune_glibc_arenas() {
     unsafe extern "C" {
         fn mallopt(param: i32, value: i32) -> i32;
     }
-    // M_MMAP_THRESHOLD = -3: keep allocations >= 64 KiB on direct mmap/munmap and disable
+    // M_MMAP_THRESHOLD = -3: keep allocations >= 32 KiB on direct mmap/munmap and disable
     // glibc's dynamic mmap threshold scaling (which otherwise rises to 32 MiB and retains
     // freed 4-16 MiB audio/image buffers in RSS). M_TRIM_THRESHOLD = -4; M_ARENA_MAX = -8.
+    // Single arena keeps malloc_trim effective without multi-MiB per-thread subheaps.
     unsafe {
-        let _ = mallopt(-3, 64 * 1024);
-        let _ = mallopt(-4, 64 * 1024);
-        let _ = mallopt(-8, 2);
+        let _ = mallopt(-3, 32 * 1024);
+        let _ = mallopt(-4, 32 * 1024);
+        let _ = mallopt(-8, 1);
     }
 }
 
@@ -700,6 +702,13 @@ pub(crate) enum Message {
     DismissBanner,
 
     HomeLoaded(Result<Vec<YtHomeShelf>, String>),
+    SpotifyHomeLoaded(Result<Vec<SpotifyHomeSection>, String>),
+    OpenSpotifyHomeItem(SpotifyHomeItem),
+    SelectHomeFeedMode(HomeFeedMode),
+    ToggleHomeQuickPicks,
+    ToggleHomeIncludeYt,
+    RefreshHome,
+    OpenSpotifyIntegrations,
     SearchInputChanged(String),
     TopSearchInputChanged(String),
     TopSearchSubmitted,
@@ -757,7 +766,6 @@ pub(crate) enum Message {
     ToggleNowPlaying,
     JumpQueue(usize),
     RemoveQueue(usize),
-    MoveQueueUpcoming(usize, usize),
     ToggleQueueLock,
     ClearQueue,
     UndoClearQueue,
@@ -805,6 +813,7 @@ pub(crate) enum Message {
     DownloadDirChanged(String),
     ToggleDownloadEmbedLyrics,
     TogglePreferLossless,
+    ToggleJioSaavn,
     ToggleBitPerfect,
     ToggleExclusiveOutput,
     SelectOutputDevice(String),
@@ -875,6 +884,7 @@ pub(crate) enum Message {
     JamRefreshCounts,
     JamCountsLoaded(HashMap<String, usize>),
     JamTrackMatched(PlayableTrack, u64, bool),
+    QueueRowPressed(usize, usize),
     ReloadNoctaliaTheme,
     OpenSettingsSection(SettingsSection),
     SpotifySpDcInputChanged(String),
@@ -923,6 +933,12 @@ pub(crate) enum Message {
     PlayStatsGenre(String),
     LocalTracksLoaded(Vec<PlayableTrack>),
     OutputDevicesLoaded(Vec<DacDevice>),
+    PickPlaylistCover(i64),
+    ClearPlaylistCover(i64),
+    PickTrackCover(PlayableTrack),
+    ClearTrackCover(PlayableTrack),
+    CustomPlaylistCoverSaved(i64, Result<Option<String>, String>),
+    CustomTrackCoverSaved(String, Result<Option<String>, String>),
 }
 
 pub(crate) struct LastWaveApp {
@@ -968,6 +984,12 @@ pub(crate) struct LastWaveApp {
     pub home_shelf_queues: Vec<(TrackQueue, TrackQueue)>,
     pub home_loading: bool,
     pub home_error: Option<String>,
+    pub spotify_home_sections: Vec<SpotifyHomeSection>,
+    pub spotify_home_loading: bool,
+    pub spotify_home_error: Option<String>,
+    pub home_local_recent: TrackQueue,
+    pub home_local_favorites: TrackQueue,
+    pub app_logo_handle: iced_image::Handle,
 
     pub search_query: String,
     pub search_filter: SearchFilter,
@@ -1031,6 +1053,8 @@ pub(crate) struct LastWaveApp {
     pub liked_keys: HashSet<String>,
     pub playlists: Vec<SavedPlaylist>,
     pub saved_playlist_queues: HashMap<i64, TrackQueue>,
+    pub custom_playlist_covers: HashMap<i64, String>,
+    pub custom_track_covers: HashMap<String, String>,
     pub new_playlist_title: String,
     pub playlist_import_url: String,
     pub playlist_importing: bool,
@@ -1062,6 +1086,10 @@ pub(crate) struct LastWaveApp {
     pub queue_filter: String,
     pub queue_flash_until: Option<Instant>,
     pub queue_undo_cleared: Option<(Vec<PlayableTrack>, Instant)>,
+    pub autoplay_pool: VecDeque<PlayableTrack>,
+    pub autoplay_recent_history: VecDeque<String>,
+    pub queue_drag_pending: Option<(usize, usize, Point)>,
+    pub queue_drag: Option<(usize, usize)>,
     pub station_inflight_key: Option<String>,
     pub library_filter: LibraryFolderFilter,
 
@@ -1173,6 +1201,14 @@ impl LastWaveApp {
             .unwrap_or_default();
         let playlists = db.load_saved_playlists();
         let saved_playlist_queues = build_saved_playlist_queues(&playlists);
+        let custom_playlist_covers: HashMap<i64, String> = db
+            .kv_get("custom_playlist_covers_v1")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let custom_track_covers: HashMap<String, String> = db
+            .kv_get("custom_track_covers_v1")
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
         let exclusions = db.load_exclusion_keys();
         let exclusion_rows = db.load_exclusions();
         let cache_stats = db.snapshot_cache_stats();
@@ -1277,6 +1313,14 @@ impl LastWaveApp {
             None
         };
         let lb_pending_count = db.count_pending_lb_listens();
+        let app_logo_handle = image::load_from_memory(APP_ICON_PNG)
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let (w, h) = (rgba.width(), rgba.height());
+                iced_image::Handle::from_rgba(w, h, rgba.into_raw())
+            })
+            .unwrap_or_else(|_| iced_image::Handle::from_bytes(APP_ICON_PNG));
+
         let app = Self {
             db,
             prefs,
@@ -1316,8 +1360,14 @@ impl LastWaveApp {
             command_query: String::new(),
             home_shelves: Vec::new(),
             home_shelf_queues: Vec::new(),
-            home_loading: true,
+            home_loading: false,
             home_error: None,
+            spotify_home_sections: Vec::new(),
+            spotify_home_loading: false,
+            spotify_home_error: None,
+            home_local_recent: empty_track_queue(),
+            home_local_favorites: empty_track_queue(),
+            app_logo_handle,
             search_query: String::new(),
             search_filter: SearchFilter::All,
             search_results: SearchResults::default(),
@@ -1377,6 +1427,8 @@ impl LastWaveApp {
             liked_keys,
             playlists,
             saved_playlist_queues,
+            custom_playlist_covers,
+            custom_track_covers,
             new_playlist_title: String::new(),
             playlist_import_url: String::new(),
             playlist_importing: false,
@@ -1406,6 +1458,10 @@ impl LastWaveApp {
             queue_filter: String::new(),
             queue_flash_until: None,
             queue_undo_cleared: None,
+            autoplay_pool: VecDeque::new(),
+            autoplay_recent_history: VecDeque::new(),
+            queue_drag_pending: None,
+            queue_drag: None,
             station_inflight_key: None,
             library_filter: LibraryFolderFilter::All,
             podcast_url_input: String::new(),
@@ -1466,12 +1522,14 @@ impl LastWaveApp {
         };
 
         let mut app = app;
+        app.rebuild_local_home_queues();
         let scan_folders = app.local_folders.clone();
+        let should_fetch_yt_home = app.prefs.lw_home_include_yt
+            || (!app.prefs.is_spotify_connected()
+                && app.stats.recent_plays.is_empty()
+                && app.playlists.is_empty()
+                && app.liked_tracks.is_empty());
         let mut startup_tasks = vec![
-            Task::perform(
-                async move { innertube.fetch_home().await.map_err(|e| e.to_string()) },
-                Message::HomeLoaded,
-            ),
             Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || scan_local_folders(&scan_folders))
@@ -1481,12 +1539,24 @@ impl LastWaveApp {
                 Message::LocalTracksLoaded,
             ),
         ];
+        if should_fetch_yt_home {
+            app.home_loading = true;
+            startup_tasks.push(Task::perform(
+                async move { innertube.fetch_home().await.map_err(|e| e.to_string()) },
+                Message::HomeLoaded,
+            ));
+        }
+        if app.prefs.is_spotify_connected() && app.prefs.lw_home_feed_mode != HomeFeedMode::Local {
+            startup_tasks.push(app.load_spotify_home_task());
+        }
         if let Some(cur) = app.snap.current.clone() {
             if let Some(art_task) = app.maybe_fetch_artwork(&cur.artwork_url) {
                 startup_tasks.push(art_task);
             }
-            if let Some(hero_task) = app.maybe_fetch_hero_artwork(&cur.artwork_url) {
-                startup_tasks.push(hero_task);
+            if app.nav == NavDestination::NowPlaying {
+                if let Some(hero_task) = app.maybe_fetch_hero_artwork(&cur.artwork_url) {
+                    startup_tasks.push(hero_task);
+                }
             }
             if app.right_panel == RightPanelKind::Lyrics || app.nav == NavDestination::NowPlaying {
                 startup_tasks.push(app.ensure_lyrics_for_current());
@@ -1507,8 +1577,19 @@ impl LastWaveApp {
         } else if app.nav == NavDestination::Jam {
             startup_tasks.push(app.fetch_jam_counts_task());
         }
-        startup_tasks.extend(app.prefetch_sidebar_playlist_covers(32));
-        startup_tasks.extend(app.prefetch_upcoming_queue_artwork(24));
+        startup_tasks.extend(app.prefetch_sidebar_playlist_covers(16));
+        let custom_track_urls: Vec<String> = app
+            .custom_track_covers
+            .values()
+            .take(16)
+            .cloned()
+            .collect();
+        for url in custom_track_urls {
+            if let Some(t) = app.maybe_fetch_artwork(&url) {
+                startup_tasks.push(t);
+            }
+        }
+        startup_tasks.extend(app.prefetch_upcoming_queue_artwork(12));
         startup_tasks.extend(app.prefetch_active_route_artwork());
         (app, Task::batch(startup_tasks))
     }
@@ -1578,6 +1659,7 @@ impl LastWaveApp {
             || self.snap.is_playing
             || self.snap.is_loading
             || self.jam_snap.phase == JamPhase::Active
+            || self.jam_snap.phase == JamPhase::Connecting
             || self.playlist_importing
             || self.queue_undo_cleared.is_some()
             || self.window_geom_dirty_at.is_some()
@@ -1860,15 +1942,20 @@ impl LastWaveApp {
                     if !self.idle_trimmed && elapsed >= Duration::from_secs(4) {
                         self.idle_trimmed = true;
                         self.audio.release_idle_output_stream();
-                        self.trim_artwork_cache(64);
+                        self.trim_artwork_cache(36);
                         self.recent_detail_cache.clear();
                         self.top_fade_cache.clear();
                         self.bottom_fade_cache.clear();
                         self.eq_curve_cache.clear();
+                        if self.nav != NavDestination::NowPlaying
+                            && matches!(self.detail, DetailView::None)
+                        {
+                            self.hero_artwork = None;
+                        }
                         self.db.checkpoint_wal();
                         trim_glibc_heap();
                     }
-                    if !self.idle_hibernated && elapsed >= Duration::from_secs(90) {
+                    if !self.idle_hibernated && elapsed >= Duration::from_secs(45) {
                         self.idle_hibernated = true;
                         if let Some(pos_ms) = self.audio.release_paused_buffers() {
                             if let Some(track) = self.snap.current.clone() {
@@ -1879,7 +1966,7 @@ impl LastWaveApp {
                             self.refresh_snap();
                             self.persist_session_now();
                         }
-                        self.trim_artwork_cache(2);
+                        self.trim_artwork_cache(16);
                         self.recent_detail_cache.clear();
                         if self.nav != NavDestination::NowPlaying {
                             self.hero_artwork = None;
@@ -1898,7 +1985,13 @@ impl LastWaveApp {
                     self.sync_discord_presence();
                 }
                 if self.audio.take_track_finished() {
-                    return self.advance_next_track();
+                    if self.jam_snap.phase == JamPhase::Active && !self.jam_snap.is_main_host() {
+                        // In a Jam session, listeners wait for the Host's authoritative track change
+                        // rather than advancing independently or triggering local radio.
+                        self.refresh_snap();
+                    } else {
+                        return self.advance_next_track();
+                    }
                 }
                 let mut tick_tasks = Vec::new();
                 if let Some(jt) = self.tick_jam_sync() {
@@ -2065,6 +2158,16 @@ impl LastWaveApp {
                     }
                     return Task::none();
                 }
+                if let Some((from_up, _abs_idx, start_pos)) = self.queue_drag_pending {
+                    let dy = pos.y - start_pos.y;
+                    if self.queue_drag.is_some() || dy.abs() > 6.0 {
+                        let max_up = self.audio.upcoming_indices().len().saturating_sub(1);
+                        let step = (dy / 50.0).round() as isize;
+                        let target = (from_up as isize + step).clamp(0, max_up as isize) as usize;
+                        self.queue_drag = Some((from_up, target));
+                    }
+                    return Task::none();
+                }
                 if let Some((start_y, start_scroll_y, did_drag, is_side)) = &mut self.lyrics_drag {
                     if *did_drag || (pos.y - *start_y).abs() > 6.0 {
                         *did_drag = true;
@@ -2152,11 +2255,41 @@ impl LastWaveApp {
                 if self.resizing.take().is_some() {
                     let _ = self.prefs.save_default();
                 }
+                if let Some((from_up, to_up)) = self.queue_drag.take() {
+                    self.queue_drag_pending = None;
+                    if from_up != to_up
+                        && !self.queue_locked
+                        && self.audio.move_upcoming_pos(from_up, to_up)
+                    {
+                        self.queue_flash_until = Some(Instant::now() + Duration::from_millis(500));
+                        self.sync_snap_queue();
+                        self.refresh_snap();
+                        self.persist_session_now();
+                        self.sync_jam_queue_now();
+                    }
+                } else if let Some((_, abs_idx, _)) = self.queue_drag_pending.take() {
+                    if let Some(track) = self.audio.jump_queue_index(abs_idx) {
+                        self.pending_resume_ms = None;
+                        self.jam_last_track_key.clear();
+                        self.sync_snap_queue();
+                        self.refresh_snap();
+                        self.sync_jam_queue_now();
+                        return self.start_playing_track(track);
+                    }
+                }
                 if let Some((_, _, did_drag, _)) = self.lyrics_drag.take() {
                     if did_drag {
                         self.last_lyrics_drag_at = Some(Instant::now());
                     }
                 }
+                Task::none()
+            }
+            Message::QueueRowPressed(up_pos, abs_idx) => {
+                let pos = load_cursor_pos();
+                self.cursor_pos = pos;
+                self.queue_drag = None;
+                self.queue_drag_pending = Some((up_pos, abs_idx, pos));
+                ACTIVE_POINTER_DRAG.store(true, Ordering::Relaxed);
                 Task::none()
             }
             Message::LyricsPointerPressed => {
@@ -2239,15 +2372,21 @@ impl LastWaveApp {
                 self.navigate_to(dest, DetailView::None);
                 self.persist_session_now();
                 if left_search {
-                    self.trim_artwork_cache(80);
+                    self.trim_artwork_cache(64);
                     trim_glibc_heap();
+                } else if dest != NavDestination::NowPlaying {
+                    self.hero_artwork = None;
                 }
                 let scroll_reset = self.reset_track_list_scroll();
                 self.command_palette_open = false;
                 self.context_menu = None;
                 let mut tasks = vec![scroll_reset];
                 tasks.extend(self.prefetch_sidebar_playlist_covers(32));
-                if dest == NavDestination::Stats {
+                if dest == NavDestination::Home {
+                    self.stats = self.db.get_local_stats_summary_for_range(self.stats_range);
+                    self.rebuild_local_home_queues();
+                    tasks.extend(self.prefetch_home_artwork(64));
+                } else if dest == NavDestination::Stats {
                     self.stats = self.db.get_local_stats_summary_for_range(self.stats_range);
                     if let Some(ref day) = self.stats_selected_day {
                         self.stats_selected_day_plays = self.db.load_plays_for_date(day);
@@ -2294,7 +2433,12 @@ impl LastWaveApp {
                     self.lyrics_last_active_idx = None;
                     tasks.push(self.ensure_lyrics_for_current());
                     tasks.push(self.scroll_now_playing_lyrics_to_active());
-                    if let Some(url) = self.snap.current.as_ref().map(|t| t.artwork_url.clone()) {
+                    if let Some(url) = self
+                        .snap
+                        .current
+                        .as_ref()
+                        .map(|t| self.resolved_track_artwork(t).to_string())
+                    {
                         if let Some(h) = self.maybe_fetch_hero_artwork(&url) {
                             tasks.push(h);
                         }
@@ -2375,6 +2519,183 @@ impl LastWaveApp {
                         self.home_error = Some(err);
                     }
                 }
+                Task::none()
+            }
+            Message::SpotifyHomeLoaded(res) => {
+                self.spotify_home_loading = false;
+                match res {
+                    Ok(sections) => {
+                        self.spotify_home_error = None;
+                        self.spotify_home_sections = sections;
+                        let mut tasks = self.prefetch_home_artwork(28);
+                        tasks.extend(self.prefetch_sidebar_playlist_covers(16));
+                        trim_glibc_heap();
+                        return if tasks.is_empty() {
+                            Task::none()
+                        } else {
+                            Task::batch(tasks)
+                        };
+                    }
+                    Err(err) => {
+                        self.spotify_home_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenSpotifyHomeItem(item) => {
+                let yt = self.innertube.clone();
+                match item.kind.as_str() {
+                    "playlist" => {
+                        let web = self.spotify_web.clone();
+                        let sp_dc = self.prefs.lw_spotify_sp_dc.clone();
+                        let secret = self.prefs.lw_spotify_otp_secret.clone();
+                        let did = self.prefs.lw_spotify_device_id.clone();
+                        let fallback_title = item.name.clone();
+                        let fallback_owner = item.subtitle.clone();
+                        let fallback_art = item.artwork_url.clone();
+                        let pid = item.id.clone();
+                        Task::perform(
+                            async move {
+                                let content = web
+                                    .fetch_playlist_content(&sp_dc, &secret, &did, &pid)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                let tracks: Vec<PlayableTrack> = content
+                                    .tracks
+                                    .into_iter()
+                                    .map(|r| PlayableTrack {
+                                        title: r.title,
+                                        artist: r.artist,
+                                        album: r.album,
+                                        artwork_url: r.artwork_url,
+                                        duration_ms: r.duration_secs.saturating_mul(1000),
+                                        ..PlayableTrack::new(String::new(), String::new())
+                                    })
+                                    .collect();
+                                let track_count = tracks.len();
+                                Ok(YouTubePlaylistResult {
+                                    id: format!("spotify:{pid}"),
+                                    title: if content.title.trim().is_empty() {
+                                        fallback_title
+                                    } else {
+                                        content.title
+                                    },
+                                    author: if content.owner.trim().is_empty() {
+                                        fallback_owner
+                                    } else {
+                                        content.owner
+                                    },
+                                    artwork_url: if content.artwork_url.trim().is_empty() {
+                                        fallback_art
+                                    } else {
+                                        content.artwork_url
+                                    },
+                                    track_count,
+                                    tracks,
+                                })
+                            },
+                            Message::PlaylistLoaded,
+                        )
+                    }
+                    "album" => {
+                        let q = if item.subtitle.trim().is_empty() {
+                            item.name.clone()
+                        } else {
+                            format!("{} {}", item.subtitle, item.name)
+                        };
+                        let fallback_q = q.clone();
+                        Task::perform(
+                            async move {
+                                if let Ok(albums) = yt.search_albums(&q).await {
+                                    if let Some(first) = albums
+                                        .into_iter()
+                                        .find(|e| e.browse_id.starts_with("MPRE"))
+                                    {
+                                        return yt
+                                            .browse_album(&first.browse_id)
+                                            .await
+                                            .map_err(|_| fallback_q.clone());
+                                    }
+                                }
+                                Err(fallback_q)
+                            },
+                            |res| match res {
+                                Ok(album) => Message::AlbumLoaded(Ok(album)),
+                                Err(q) => Message::AlbumDirectFallback(q),
+                            },
+                        )
+                    }
+                    "artist" => {
+                        let q = item.name.clone();
+                        let fallback_q = q.clone();
+                        Task::perform(
+                            async move {
+                                if let Ok(artists) = yt.search_artists(&q).await {
+                                    if let Some(first) =
+                                        artists.into_iter().find(|e| e.browse_id.starts_with("UC"))
+                                    {
+                                        return yt
+                                            .browse_artist(&first.browse_id)
+                                            .await
+                                            .map_err(|_| fallback_q.clone());
+                                    }
+                                }
+                                Err(fallback_q)
+                            },
+                            |res| match res {
+                                Ok(artist) => Message::ArtistLoaded(Ok(artist)),
+                                Err(q) => Message::ArtistDirectFallback(q),
+                            },
+                        )
+                    }
+                    _ => Task::none(),
+                }
+            }
+            Message::SelectHomeFeedMode(mode) => {
+                self.prefs.lw_home_feed_mode = mode;
+                let _ = self.prefs.save_default();
+                self.rebuild_local_home_queues();
+                let mut tasks = self.prefetch_home_artwork(64);
+                if mode != HomeFeedMode::Local
+                    && self.prefs.is_spotify_connected()
+                    && self.spotify_home_sections.is_empty()
+                    && !self.spotify_home_loading
+                {
+                    tasks.push(self.load_spotify_home_task());
+                }
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
+            }
+            Message::ToggleHomeQuickPicks => {
+                self.prefs.lw_home_show_quick_picks = !self.prefs.lw_home_show_quick_picks;
+                let _ = self.prefs.save_default();
+                Task::none()
+            }
+            Message::ToggleHomeIncludeYt => {
+                self.prefs.lw_home_include_yt = !self.prefs.lw_home_include_yt;
+                let _ = self.prefs.save_default();
+                if self.prefs.lw_home_include_yt && self.home_shelves.is_empty() && !self.home_loading {
+                    self.home_loading = true;
+                    let yt = self.innertube.clone();
+                    return Task::perform(
+                        async move { yt.fetch_home().await.map_err(|e| e.to_string()) },
+                        Message::HomeLoaded,
+                    );
+                } else if !self.prefs.lw_home_include_yt {
+                    self.home_shelves.clear();
+                    self.home_shelf_queues.clear();
+                    self.trim_artwork_cache(72);
+                    trim_glibc_heap();
+                }
+                Task::none()
+            }
+            Message::RefreshHome => self.refresh_home_task(),
+            Message::OpenSpotifyIntegrations => {
+                self.settings_section = SettingsSection::Integrations;
+                self.navigate_to(NavDestination::Settings, DetailView::None);
                 Task::none()
             }
             Message::SearchInputChanged(q) => {
@@ -2805,6 +3126,7 @@ impl LastWaveApp {
             Message::PlayTrack(queue, index) => {
                 self.context_menu = None;
                 self.pending_resume_ms = None;
+                self.autoplay_pool.clear();
                 let Some(track) = queue.get(index).cloned() else {
                     return Task::none();
                 };
@@ -2818,6 +3140,7 @@ impl LastWaveApp {
                 }
                 self.sync_snap_queue();
                 self.refresh_snap();
+                self.sync_jam_queue_now();
                 self.start_playing_track(track)
             }
             Message::QueueRowAction(action, queue, index) => {
@@ -2849,6 +3172,7 @@ impl LastWaveApp {
                 self.sync_snap_queue();
                 self.refresh_snap();
                 self.persist_session_now();
+                self.sync_jam_queue_now();
                 self.status_banner = Some(format!("Playing \"{}\" next", track.title));
                 Task::none()
             }
@@ -2869,6 +3193,7 @@ impl LastWaveApp {
                 self.sync_snap_queue();
                 self.refresh_snap();
                 self.persist_session_now();
+                self.sync_jam_queue_now();
                 self.status_banner = Some(format!("Added \"{}\" to queue", track.title));
                 Task::none()
             }
@@ -3016,6 +3341,7 @@ impl LastWaveApp {
                         self.sync_snap_queue();
                         self.refresh_snap();
                         self.persist_session_now();
+                        self.sync_jam_queue_now();
                         self.status_banner = Some(format!("Station ready · {total_station} tracks"));
                         if !tasks.is_empty() {
                             return Task::batch(tasks);
@@ -3179,7 +3505,11 @@ impl LastWaveApp {
                         if !track.video_id.is_empty() {
                             self.audio.update_track_video_id(&track, &track.video_id);
                         }
-                        let badge = stream.quality_badge();
+                        let badge = if stream.cache_key.starts_with("jiosaavn:") {
+                            format!("SAAVN · {}k", stream.bitrate_kbps)
+                        } else {
+                            stream.quality_badge()
+                        };
                         self.audio.set_stream_metadata(
                             stream.audio_codec.clone(),
                             stream.bitrate_kbps,
@@ -3202,11 +3532,14 @@ impl LastWaveApp {
                         trim_glibc_heap();
                         self.send_now_playing(&track);
                         let mut tasks = Vec::new();
-                        if let Some(t) = self.maybe_fetch_artwork(&track.artwork_url) {
+                        let resolved_art = self.resolved_track_artwork(&track).to_string();
+                        if let Some(t) = self.maybe_fetch_artwork(&resolved_art) {
                             tasks.push(t);
                         }
-                        if let Some(h) = self.maybe_fetch_hero_artwork(&track.artwork_url) {
-                            tasks.push(h);
+                        if self.nav == NavDestination::NowPlaying {
+                            if let Some(h) = self.maybe_fetch_hero_artwork(&resolved_art) {
+                                tasks.push(h);
+                            }
                         }
                         if self.right_panel == RightPanelKind::Lyrics
                             || self.nav == NavDestination::NowPlaying
@@ -3241,14 +3574,25 @@ impl LastWaveApp {
                 let pending = std::mem::take(&mut self.endless_radio_pending_advance);
                 match res {
                     Ok(radio_tracks) => {
+                        self.autoplay_pool.make_contiguous();
+                        let pool_slice = self.autoplay_pool.as_slices().0;
+                        let current_key = self
+                            .snap
+                            .current
+                            .as_ref()
+                            .map(Self::autoplay_cooldown_key);
                         let mut fresh: Vec<PlayableTrack> = Vec::new();
                         for rt in radio_tracks {
-                            if fresh.len() >= 10 {
+                            if fresh.len() >= 12 {
                                 break;
                             }
+                            let cd_key = Self::autoplay_cooldown_key(&rt);
                             if self.exclusions.contains(&rt.queue_key())
                                 || is_disallowed_music_title(&rt.title, "")
+                                || current_key.as_deref() == Some(cd_key.as_str())
+                                || self.autoplay_recent_history.iter().any(|k| k == &cd_key)
                                 || is_radio_duplicate(&rt, &self.snap.queue)
+                                || is_radio_duplicate(&rt, pool_slice)
                                 || is_radio_duplicate(&rt, &fresh)
                             {
                                 continue;
@@ -3256,10 +3600,13 @@ impl LastWaveApp {
                             fresh.push(rt);
                         }
                         if !fresh.is_empty() {
-                            let mut tasks = self.prefetch_collection_track_covers(&fresh, 12);
-                            self.audio.append_tracks(fresh, Some(40));
-                            self.sync_snap_queue();
-                            self.refresh_snap();
+                            let mut tasks = self.prefetch_collection_track_covers(&fresh, 6);
+                            for rt in fresh {
+                                if self.autoplay_pool.len() >= 20 {
+                                    break;
+                                }
+                                self.autoplay_pool.push_back(rt);
+                            }
                             if pending {
                                 tasks.push(self.advance_next_track());
                             }
@@ -3336,6 +3683,7 @@ impl LastWaveApp {
             Message::ToggleShuffle => {
                 self.audio.toggle_shuffle();
                 self.snap = self.audio.snapshot();
+                self.sync_jam_queue_now();
                 Task::none()
             }
             Message::CycleRepeat => {
@@ -3392,7 +3740,12 @@ impl LastWaveApp {
                         self.ensure_lyrics_for_current(),
                         self.scroll_now_playing_lyrics_to_active(),
                     ];
-                    if let Some(url) = self.snap.current.as_ref().map(|t| t.artwork_url.clone()) {
+                    if let Some(url) = self
+                        .snap
+                        .current
+                        .as_ref()
+                        .map(|t| self.resolved_track_artwork(t).to_string())
+                    {
                         if let Some(h) = self.maybe_fetch_hero_artwork(&url) {
                             tasks.push(h);
                         }
@@ -3404,8 +3757,10 @@ impl LastWaveApp {
             Message::JumpQueue(idx) => {
                 if let Some(track) = self.audio.jump_queue_index(idx) {
                     self.pending_resume_ms = None;
+                    self.jam_last_track_key.clear();
                     self.sync_snap_queue();
                     self.refresh_snap();
+                    self.sync_jam_queue_now();
                     return self.start_playing_track(track);
                 }
                 Task::none()
@@ -3416,6 +3771,7 @@ impl LastWaveApp {
                     self.sync_snap_queue();
                     self.refresh_snap();
                     self.persist_session_now();
+                    self.sync_jam_queue_now();
                     if removed_current {
                         self.pending_resume_ms = None;
                         if let Some(next_track) = replacement {
@@ -3430,15 +3786,6 @@ impl LastWaveApp {
                 }
                 Task::none()
             }
-            Message::MoveQueueUpcoming(from_pos, to_pos) => {
-                if !self.queue_locked && self.audio.move_upcoming_pos(from_pos, to_pos) {
-                    self.queue_flash_until = Some(Instant::now() + Duration::from_millis(550));
-                    self.sync_snap_queue();
-                    self.refresh_snap();
-                    self.persist_session_now();
-                }
-                Task::none()
-            }
             Message::ToggleQueueLock => {
                 self.queue_locked = !self.queue_locked;
                 Task::none()
@@ -3449,6 +3796,7 @@ impl LastWaveApp {
                     self.sync_snap_queue();
                     self.refresh_snap();
                     self.persist_session_now();
+                    self.sync_jam_queue_now();
                     trim_glibc_heap();
                     if !removed.is_empty() {
                         let count = removed.len();
@@ -3467,6 +3815,7 @@ impl LastWaveApp {
                         self.sync_snap_queue();
                         self.refresh_snap();
                         self.persist_session_now();
+                        self.sync_jam_queue_now();
                         self.status_banner = Some(format!("Restored {count} tracks to queue"));
                     }
                 }
@@ -3489,7 +3838,7 @@ impl LastWaveApp {
                         self.playlists = self.db.load_saved_playlists();
                         self.saved_playlist_queues = build_saved_playlist_queues(&self.playlists);
                         self.status_banner = Some(format!("Saved queue as \"{base}\""));
-                        let tasks = self.prefetch_sidebar_playlist_covers(12);
+                        let tasks = self.prefetch_sidebar_playlist_covers(32);
                         self.navigate_to(NavDestination::Playlists, DetailView::SavedPlaylist(id));
                         return Task::batch(tasks);
                     }
@@ -3500,6 +3849,7 @@ impl LastWaveApp {
                 if !queue.is_empty() {
                     self.context_menu = None;
                     self.pending_resume_ms = None;
+                    self.autoplay_pool.clear();
                     self.radio_seeds.clear();
                     self.radio_inflight_seed = None;
                     self.endless_radio_pending_advance = false;
@@ -3509,6 +3859,7 @@ impl LastWaveApp {
                     }
                     self.sync_snap_queue();
                     self.refresh_snap();
+                    self.sync_jam_queue_now();
                     let start_idx = if self.snap.queue.len() > 1 {
                         let seed = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -3522,6 +3873,7 @@ impl LastWaveApp {
                         if let Some(chosen) = self.audio.jump_queue_index(start_idx) {
                             self.sync_snap_queue();
                             self.refresh_snap();
+                            self.sync_jam_queue_now();
                             return self.start_playing_track(chosen);
                         }
                     }
@@ -3540,6 +3892,7 @@ impl LastWaveApp {
                         self.audio.set_queue(queue.as_ref().clone(), 0);
                         self.sync_snap_queue();
                         self.refresh_snap();
+                        self.sync_jam_queue_now();
                         if let Some(first) = self.snap.queue.first().cloned() {
                             return self.start_playing_track(first);
                         }
@@ -3550,6 +3903,7 @@ impl LastWaveApp {
                         self.sync_snap_queue();
                         self.refresh_snap();
                         self.persist_session_now();
+                        self.sync_jam_queue_now();
                         self.status_banner = Some(format!("Added {} tracks to queue", queue.len()));
                     }
                 }
@@ -3668,7 +4022,7 @@ impl LastWaveApp {
                         self.artwork_order.push_back(url.clone());
                     }
                     self.artwork_cache.insert(url, handle);
-                    self.trim_artwork_cache(160);
+                    self.trim_artwork_cache(72);
                     trim_glibc_heap();
                 }
                 Task::none()
@@ -3742,6 +4096,11 @@ impl LastWaveApp {
             }
             Message::TogglePreferLossless => {
                 self.prefs.lw_prefer_lossless_streaming = !self.prefs.lw_prefer_lossless_streaming;
+                let _ = self.prefs.save_default();
+                Task::none()
+            }
+            Message::ToggleJioSaavn => {
+                self.prefs.lw_jiosaavn_enabled = !self.prefs.lw_jiosaavn_enabled;
                 let _ = self.prefs.save_default();
                 Task::none()
             }
@@ -4056,7 +4415,11 @@ impl LastWaveApp {
                         self.spotify_status =
                             Some("Spotify Web session verified — private playlists and Liked Songs unlocked.".into());
                         self.status_banner = Some("Connected to Spotify Web via sp_dc".into());
-                        return self.load_spotify_playlists_task();
+                        let mut tasks = vec![self.load_spotify_playlists_task()];
+                        if self.prefs.lw_home_feed_mode != HomeFeedMode::Local {
+                            tasks.push(self.load_spotify_home_task());
+                        }
+                        return Task::batch(tasks);
                     }
                     SpotifySessionCheck::Refused => {
                         self.spotify_status = Some(
@@ -4079,6 +4442,8 @@ impl LastWaveApp {
                 let _ = self.prefs.save_default();
                 self.spotify_auth.invalidate();
                 self.spotify_playlists.clear();
+                self.spotify_home_sections.clear();
+                self.spotify_home_error = None;
                 self.spotify_sp_dc_input.clear();
                 self.spotify_status = Some("Disconnected Spotify Web session.".into());
                 self.status_banner = Some("Disconnected Spotify Web session".into());
@@ -4330,12 +4695,14 @@ impl LastWaveApp {
             Message::PlayTrackDirect(track) => {
                 self.context_menu = None;
                 self.pending_resume_ms = None;
+                self.autoplay_pool.clear();
                 self.radio_seeds.clear();
                 self.radio_inflight_seed = None;
                 self.endless_radio_pending_advance = false;
                 self.audio.set_queue(vec![track.clone()], 0);
                 self.sync_snap_queue();
                 self.refresh_snap();
+                self.sync_jam_queue_now();
                 self.start_playing_track(track)
             }
             Message::SelectStatsRange(range) => {
@@ -4534,7 +4901,12 @@ impl LastWaveApp {
             Message::ToggleAutoplay => {
                 self.prefs.lw_autoplay_similar = !self.prefs.lw_autoplay_similar;
                 let _ = self.prefs.save_default();
-                Task::none()
+                if !self.prefs.lw_autoplay_similar {
+                    self.autoplay_pool.clear();
+                    self.endless_radio_pending_advance = false;
+                    return Task::none();
+                }
+                self.maybe_refill_radio()
             }
             Message::ToggleScrobbling => {
                 self.prefs.lw_scrobbling_enabled = !self.prefs.lw_scrobbling_enabled;
@@ -4583,13 +4955,22 @@ impl LastWaveApp {
                 self.navigate_to(cur_nav, DetailView::SavedPlaylist(id));
                 let mut tasks = vec![self.reset_track_list_scroll()];
                 if let Some(pl) = self.playlists.iter().find(|p| p.id == id).cloned() {
-                    if let Some(first_url) = pl
-                        .tracks
-                        .iter()
-                        .map(|t| t.artwork_url.trim())
-                        .find(|u| !u.is_empty())
-                    {
-                        if let Some(hero) = self.maybe_fetch_hero_artwork(first_url) {
+                    let custom_or_first = {
+                        let c = self.resolved_playlist_cover(&pl);
+                        if !c.is_empty() {
+                            Some(c.to_string())
+                        } else {
+                            pl.tracks
+                                .iter()
+                                .map(|t| self.resolved_track_artwork(t).trim().to_string())
+                                .find(|u| !u.is_empty())
+                        }
+                    };
+                    if let Some(hero_src) = custom_or_first {
+                        if let Some(t) = self.maybe_fetch_artwork(&hero_src) {
+                            tasks.push(t);
+                        }
+                        if let Some(hero) = self.maybe_fetch_hero_artwork(&hero_src) {
                             tasks.push(hero);
                         }
                     }
@@ -4820,6 +5201,7 @@ impl LastWaveApp {
                 self.jam_reply_to = None;
                 self.jam_chat_input.clear();
                 self.pending_jam_seek_ms = None;
+                self.sync_discord_presence();
                 self.fetch_jam_counts_task()
             }
             Message::JamChatInputChanged(txt) => {
@@ -4878,9 +5260,136 @@ impl LastWaveApp {
                 Task::none()
             }
             Message::JamTrackMatched(track, pos_ms, is_playing) => {
+                let now = Self::jam_now_ms();
+                let tkey = if !track.video_id.is_empty() {
+                    track.video_id.clone()
+                } else {
+                    track.title.clone()
+                };
+                self.jam_quiet_until_ms = now + 2600;
+                self.jam_last_track_key = tkey;
+                self.jam_last_playing = Some(is_playing);
+                self.jam_last_pos_ms = pos_ms;
+                self.jam_last_wall_ms = now;
                 self.pending_jam_seek_ms = Some((track.queue_key(), pos_ms, !is_playing));
-                self.audio.set_queue(vec![track.clone()], 0);
-                self.start_playing_track(track)
+                let mut tasks = self.sync_local_queue_with_jam(track.clone());
+                tasks.push(self.start_playing_track(track));
+                Task::batch(tasks)
+            }
+            Message::PickPlaylistCover(playlist_id) => {
+                Task::perform(
+                    async move {
+                        let res = pick_and_copy_custom_cover(&format!("pl_{playlist_id}")).await;
+                        (playlist_id, res)
+                    },
+                    |(id, res)| Message::CustomPlaylistCoverSaved(id, res),
+                )
+            }
+            Message::ClearPlaylistCover(playlist_id) => {
+                if let Some(old) = self.custom_playlist_covers.remove(&playlist_id) {
+                    let _ = std::fs::remove_file(&old);
+                    self.artwork_cache.remove(&old);
+                    if self.hero_artwork.as_ref().is_some_and(|(u, _)| u == &old) {
+                        self.hero_artwork = None;
+                    }
+                    if let Ok(json) = serde_json::to_string(&self.custom_playlist_covers) {
+                        self.db.kv_set("custom_playlist_covers_v1", &json);
+                    }
+                    self.status_banner = Some("Reset playlist cover to default mosaic".into());
+                }
+                Task::none()
+            }
+            Message::CustomPlaylistCoverSaved(playlist_id, res) => {
+                match res {
+                    Ok(Some(path)) => {
+                        if let Some(old) = self.custom_playlist_covers.insert(playlist_id, path.clone()) {
+                            if old != path {
+                                let _ = std::fs::remove_file(&old);
+                            }
+                        }
+                        if let Ok(json) = serde_json::to_string(&self.custom_playlist_covers) {
+                            self.db.kv_set("custom_playlist_covers_v1", &json);
+                        }
+                        self.status_banner = Some("Updated playlist thumbnail".into());
+                        let mut tasks = Vec::new();
+                        if let Some(t) = self.maybe_fetch_artwork(&path) {
+                            tasks.push(t);
+                        }
+                        if let Some(h) = self.maybe_fetch_hero_artwork(&path) {
+                            tasks.push(h);
+                        }
+                        return if tasks.is_empty() {
+                            Task::none()
+                        } else {
+                            Task::batch(tasks)
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.status_banner = Some(format!("Could not update cover: {e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::PickTrackCover(track) => {
+                self.context_menu = None;
+                let track_key = track.queue_key();
+                Task::perform(
+                    async move {
+                        let slug = format!("trk_{}", short_key_hash(&track_key));
+                        let res = pick_and_copy_custom_cover(&slug).await;
+                        (track_key, res)
+                    },
+                    |(k, res)| Message::CustomTrackCoverSaved(k, res),
+                )
+            }
+            Message::ClearTrackCover(track) => {
+                self.context_menu = None;
+                let key = track.queue_key();
+                if let Some(old) = self.custom_track_covers.remove(&key) {
+                    let _ = std::fs::remove_file(&old);
+                    self.artwork_cache.remove(&old);
+                    if self.hero_artwork.as_ref().is_some_and(|(u, _)| u == &old) {
+                        self.hero_artwork = None;
+                    }
+                    if let Ok(json) = serde_json::to_string(&self.custom_track_covers) {
+                        self.db.kv_set("custom_track_covers_v1", &json);
+                    }
+                    self.status_banner = Some(format!("Reset cover for \"{}\"", track.title));
+                }
+                Task::none()
+            }
+            Message::CustomTrackCoverSaved(track_key, res) => {
+                match res {
+                    Ok(Some(path)) => {
+                        if let Some(old) = self.custom_track_covers.insert(track_key, path.clone()) {
+                            if old != path {
+                                let _ = std::fs::remove_file(&old);
+                            }
+                        }
+                        if let Ok(json) = serde_json::to_string(&self.custom_track_covers) {
+                            self.db.kv_set("custom_track_covers_v1", &json);
+                        }
+                        self.status_banner = Some("Updated custom track thumbnail".into());
+                        let mut tasks = Vec::new();
+                        if let Some(t) = self.maybe_fetch_artwork(&path) {
+                            tasks.push(t);
+                        }
+                        if let Some(h) = self.maybe_fetch_hero_artwork(&path) {
+                            tasks.push(h);
+                        }
+                        return if tasks.is_empty() {
+                            Task::none()
+                        } else {
+                            Task::batch(tasks)
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.status_banner = Some(format!("Could not update track cover: {e}"));
+                    }
+                }
+                Task::none()
             }
         }
     }
@@ -4911,14 +5420,37 @@ impl LastWaveApp {
 
     fn run_periodic_eviction(&mut self) {
         self.last_active_eviction = Instant::now();
-        self.trim_artwork_cache(120);
+        self.trim_artwork_cache(48);
         self.recent_detail_cache.clear();
         if self.nav != NavDestination::NowPlaying {
             self.top_fade_cache.clear();
             self.bottom_fade_cache.clear();
+            if matches!(self.detail, DetailView::None) {
+                self.hero_artwork = None;
+            }
+        }
+        if !matches!(self.detail, DetailView::Artist(_)) {
+            self.artist_banner = None;
         }
         if self.right_panel != RightPanelKind::Equalizer {
             self.eq_curve_cache.clear();
+        }
+        if self.prefs.lw_home_feed_mode == HomeFeedMode::Spotify
+            && !self.prefs.lw_home_include_yt
+            && !self.home_shelves.is_empty()
+        {
+            self.home_shelves.clear();
+            self.home_shelves.shrink_to_fit();
+            self.home_shelf_queues.clear();
+            self.home_shelf_queues.shrink_to_fit();
+        } else if self.prefs.lw_home_feed_mode == HomeFeedMode::YouTube
+            && !self.spotify_home_sections.is_empty()
+        {
+            self.spotify_home_sections.clear();
+            self.spotify_home_sections.shrink_to_fit();
+        }
+        if self.radio_seeds.len() > 64 {
+            self.radio_seeds.clear();
         }
         self.db.checkpoint_wal();
         trim_glibc_heap();
@@ -4959,7 +5491,15 @@ impl LastWaveApp {
                 self.detail = DetailView::None;
                 self.sync_detail_queue();
                 trim_glibc_heap();
-                self.reset_track_list_scroll()
+                let mut tasks = vec![self.reset_track_list_scroll()];
+                if self.nav == NavDestination::NowPlaying {
+                    self.lyrics_auto_follow = true;
+                    self.lyrics_last_active_idx = None;
+                    tasks.push(self.ensure_lyrics_for_current());
+                    tasks.push(self.scroll_now_playing_lyrics_to_active());
+                }
+                tasks.extend(self.prefetch_active_route_artwork());
+                Task::batch(tasks)
             }
             DetailTarget::SavedPlaylist(id) => {
                 self.detail = DetailView::SavedPlaylist(id);
@@ -5040,6 +5580,9 @@ impl LastWaveApp {
         }
         self.nav = dest;
         self.now_playing_menu_open = false;
+        if self.nav != NavDestination::NowPlaying && matches!(self.detail, DetailView::None) {
+            self.hero_artwork = None;
+        }
         self.sync_detail_queue();
         trim_glibc_heap();
     }
@@ -5304,16 +5847,38 @@ impl LastWaveApp {
         c.accent
     }
 
+    pub(crate) fn resolved_track_artwork<'a>(&'a self, track: &'a PlayableTrack) -> &'a str {
+        if let Some(custom) = self.custom_track_covers.get(&track.queue_key()) {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        track.artwork_url.trim()
+    }
+
+    pub(crate) fn resolved_playlist_cover<'a>(&'a self, pl: &'a SavedPlaylist) -> &'a str {
+        if let Some(custom) = self.custom_playlist_covers.get(&pl.id) {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        pl.tracks
+            .iter()
+            .map(|t| self.resolved_track_artwork(t))
+            .find(|u| !u.is_empty())
+            .unwrap_or("")
+    }
+
     fn prefetch_sidebar_playlist_covers(&mut self, max_playlists: usize) -> Vec<Task<Message>> {
         let urls: Vec<String> = self
             .playlists
             .iter()
             .take(max_playlists)
             .filter_map(|pl| {
-                pl.tracks
-                    .iter()
-                    .map(|t| t.artwork_url.trim().to_string())
-                    .find(|u| !u.is_empty())
+                let u = self.resolved_playlist_cover(pl).to_string();
+                (!u.is_empty()).then_some(u)
             })
             .collect();
         let mut tasks = Vec::new();
@@ -5334,7 +5899,7 @@ impl LastWaveApp {
         let urls: Vec<String> = tracks
             .iter()
             .filter_map(|t| {
-                let u = t.artwork_url.trim().to_string();
+                let u = self.resolved_track_artwork(t).to_string();
                 if u.is_empty() || !seen.insert(u.clone()) {
                     None
                 } else {
@@ -5368,6 +5933,34 @@ impl LastWaveApp {
     fn prefetch_home_artwork(&mut self, max_urls: usize) -> Vec<Task<Message>> {
         let mut seen = HashSet::new();
         let mut urls: Vec<String> = Vec::new();
+        for sec in &self.spotify_home_sections {
+            for item in sec.items.iter().take(12) {
+                let u = item.artwork_url.trim().to_string();
+                if !u.is_empty() && seen.insert(u.clone()) {
+                    urls.push(u);
+                    if urls.len() >= max_urls {
+                        break;
+                    }
+                }
+            }
+            if urls.len() >= max_urls {
+                break;
+            }
+        }
+        for t in self
+            .home_local_recent
+            .iter()
+            .take(16)
+            .chain(self.home_local_favorites.iter().take(16))
+        {
+            let u = self.resolved_track_artwork(t).trim().to_string();
+            if !u.is_empty() && seen.insert(u.clone()) {
+                urls.push(u);
+                if urls.len() >= max_urls {
+                    break;
+                }
+            }
+        }
         for shelf in &self.home_shelves {
             for t in shelf.tracks.iter().take(8).chain(shelf.track_cards.iter().take(12)) {
                 let u = t.artwork_url.trim().to_string();
@@ -5508,7 +6101,18 @@ impl LastWaveApp {
                 tasks.extend(self.prefetch_artist_assets(&artist));
             }
             DetailView::None => match self.nav {
-                NavDestination::Home => tasks.extend(self.prefetch_home_artwork(64)),
+                NavDestination::NowPlaying => {
+                    if let Some(cur) = self.snap.current.clone() {
+                        let u = self.resolved_track_artwork(&cur).to_string();
+                        if let Some(t) = self.maybe_fetch_artwork(&u) {
+                            tasks.push(t);
+                        }
+                        if let Some(h) = self.maybe_fetch_hero_artwork(&u) {
+                            tasks.push(h);
+                        }
+                    }
+                }
+                NavDestination::Home => tasks.extend(self.prefetch_home_artwork(28)),
                 NavDestination::Search => {
                     let q = Arc::clone(&self.search_queue);
                     tasks.extend(self.prefetch_collection_track_covers(&q, 36));
@@ -5805,6 +6409,11 @@ impl LastWaveApp {
         self.lyrics_last_active_idx = None;
         self.lyrics_scroll_target_y = None;
         self.lyrics_scroll_y = 0.0;
+        if track.playback_url.is_empty() && track.title.trim().is_empty() && track.video_id.is_empty()
+        {
+            return Task::none();
+        }
+        self.record_autoplay_history(&track);
 
         if !track.playback_url.is_empty() {
             let url = track.playback_url.clone();
@@ -5843,15 +6452,56 @@ impl LastWaveApp {
         let tier = self.prefs.lossless_tier();
         let addon_roots = self.prefs.lw_addon_urls.clone();
         let prefer_lossless = self.prefs.lw_prefer_lossless_streaming;
+        let jiosaavn_enabled = self.prefs.lw_jiosaavn_enabled;
 
         Task::perform(
             async move {
                 let mut resolved_track = track;
+                let allow_jiosaavn = jiosaavn_enabled
+                    && tier != AudioQualityTier::YoutubeOnly
+                    && !resolved_track.artist.trim().is_empty()
+                    && !resolved_track.artist.eq_ignore_ascii_case("unknown artist");
+                let saavn_first = allow_jiosaavn
+                    && matches!(tier, AudioQualityTier::DataSaver | AudioQualityTier::Mp3320);
+                let saavn_max_kbps = match tier {
+                    AudioQualityTier::DataSaver => Some(jiosaavn::DATA_SAVER_MAX_KBPS),
+                    AudioQualityTier::Mp3320 => Some(320),
+                    _ => None,
+                };
+                let expected_secs = (resolved_track.duration_ms > 0)
+                    .then_some((resolved_track.duration_ms / 1000) as i64);
+
+                if saavn_first {
+                    if let Some(stream) = jiosaavn::resolve_stream(
+                        &resolved_track.title,
+                        &resolved_track.artist,
+                        &resolved_track.album,
+                        expected_secs,
+                        saavn_max_kbps,
+                    )
+                    .await
+                    {
+                        return (resolved_track, Ok(stream));
+                    }
+                }
                 if prefer_lossless && !addon_roots.is_empty() && tier.code() >= 5 {
                     let addons = AddonClient::new(addon_roots, "");
                     if let Ok(Some(stream)) = addons
                         .resolve_lossless(&resolved_track.title, &resolved_track.artist, tier.code())
                         .await
+                    {
+                        return (resolved_track, Ok(stream));
+                    }
+                }
+                if allow_jiosaavn && !saavn_first {
+                    if let Some(stream) = jiosaavn::resolve_stream(
+                        &resolved_track.title,
+                        &resolved_track.artist,
+                        &resolved_track.album,
+                        expected_secs,
+                        saavn_max_kbps,
+                    )
+                    .await
                     {
                         return (resolved_track, Ok(stream));
                     }
@@ -5885,8 +6535,15 @@ impl LastWaveApp {
 
     fn advance_next_track(&mut self) -> Task<Message> {
         self.pending_resume_ms = None;
-        let Some(track) = self.audio.advance_queue_next() else {
-            if self.prefs.lw_autoplay_similar {
+        let in_jam_non_host =
+            self.jam_snap.phase == JamPhase::Active && !self.jam_snap.is_main_host();
+        let next_track = if let Some(track) = self.audio.advance_queue_next() {
+            Some(track)
+        } else if self.prefs.lw_autoplay_similar && !in_jam_non_host {
+            if let Some(next_auto) = self.pop_next_autoplay_track() {
+                self.audio.append_tracks(vec![next_auto], Some(40));
+                self.audio.advance_queue_next()
+            } else {
                 if let Some(seed) = self
                     .snap
                     .current
@@ -5905,33 +6562,87 @@ impl LastWaveApp {
                     self.status_banner = Some("Loading similar tracks...".into());
                     return self.trigger_radio_load(&seed);
                 }
+                None
             }
+        } else {
+            None
+        };
+        let Some(track) = next_track else {
             return Task::none();
         };
+        // Clear so even sequential duplicates broadcast cleanly to the Jam room.
+        self.jam_last_track_key.clear();
         self.sync_snap_queue();
         self.refresh_snap();
+        self.sync_jam_queue_now();
         let play_task = self.start_playing_track(track);
         let radio_task = self.maybe_refill_radio();
         Task::batch([play_task, radio_task])
     }
 
-    /// Mirrors LastWave mobile/desktop endless-radio behavior: keeps at least 6 tracks queued ahead.
+    fn autoplay_cooldown_key(track: &PlayableTrack) -> String {
+        let title = track.title.trim().to_lowercase();
+        let artist = primary_artist_name(&track.artist).trim().to_lowercase();
+        format!("{title}|{artist}")
+    }
+
+    fn is_in_autoplay_cooldown(&self, key: &str) -> bool {
+        self.autoplay_recent_history.iter().any(|k| k == key)
+    }
+
+    /// Records a track in the 15-song Autoplay cooldown window so it won't repeat immediately.
+    fn record_autoplay_history(&mut self, track: &PlayableTrack) {
+        if track.title.trim().is_empty() {
+            return;
+        }
+        let key = Self::autoplay_cooldown_key(track);
+        self.autoplay_recent_history.retain(|k| k != &key);
+        self.autoplay_recent_history.push_back(key);
+        while self.autoplay_recent_history.len() > 15 {
+            self.autoplay_recent_history.pop_front();
+        }
+    }
+
+    fn pop_next_autoplay_track(&mut self) -> Option<PlayableTrack> {
+        let current_key = self
+            .snap
+            .current
+            .as_ref()
+            .map(Self::autoplay_cooldown_key);
+        while let Some(candidate) = self.autoplay_pool.pop_front() {
+            let cd_key = Self::autoplay_cooldown_key(&candidate);
+            if self.exclusions.contains(&candidate.queue_key())
+                || is_disallowed_music_title(&candidate.title, "")
+                || current_key.as_deref() == Some(cd_key.as_str())
+                || self.is_in_autoplay_cooldown(&cd_key)
+                || is_radio_duplicate(&candidate, &self.snap.queue)
+            {
+                continue;
+            }
+            return Some(candidate);
+        }
+        None
+    }
+
+    /// Prefetches similar recommendations into the hidden pool once no manual queued tracks remain.
     fn maybe_refill_radio(&mut self) -> Task<Message> {
-        if !self.prefs.lw_autoplay_similar || self.radio_inflight_seed.is_some() {
+        if (self.jam_snap.phase == JamPhase::Active && !self.jam_snap.is_main_host())
+            || !self.prefs.lw_autoplay_similar
+            || self.radio_inflight_seed.is_some()
+        {
             return Task::none();
         }
-        if self.snap.queue.is_empty() {
+        if self.snap.queue.is_empty() && self.snap.current.is_none() {
             return Task::none();
         }
-        let remaining = self.snap.queue.len().saturating_sub(self.snap.queue_index + 1);
-        if remaining > 6 {
+        if !self.audio.upcoming_indices().is_empty() || self.autoplay_pool.len() >= 3 {
             return Task::none();
         }
         let Some(seed) = self
             .snap
-            .queue
-            .last()
-            .or(self.snap.current.as_ref())
+            .current
+            .as_ref()
+            .or_else(|| self.snap.queue.last())
             .cloned()
         else {
             return Task::none();
@@ -6160,6 +6871,12 @@ impl LastWaveApp {
             self.discord.clear();
             return;
         }
+        let jam_url = if self.jam_snap.phase == JamPhase::Active && !self.jam_snap.room_code.is_empty()
+        {
+            JamClient::invite_link(&self.jam_server_input, &self.jam_snap.room_code)
+        } else {
+            String::new()
+        };
         if let Some(ref track) = self.snap.current {
             self.discord.update_state(
                 true,
@@ -6168,6 +6885,7 @@ impl LastWaveApp {
                 &track.artist,
                 &track.album,
                 &track.artwork_url,
+                &jam_url,
                 self.snap.position_ms,
                 self.snap.duration_ms,
             );
@@ -6193,6 +6911,94 @@ impl LastWaveApp {
             },
             Message::SpotifyPlaylistsLoaded,
         )
+    }
+
+    fn load_spotify_home_task(&mut self) -> Task<Message> {
+        let cookie = self.prefs.lw_spotify_sp_dc.trim().to_string();
+        if cookie.is_empty() || self.spotify_home_loading {
+            return Task::none();
+        }
+        self.spotify_home_loading = true;
+        let web = self.spotify_web.clone();
+        let secret = self.prefs.lw_spotify_otp_secret.clone();
+        let did = self.prefs.lw_spotify_device_id.clone();
+        Task::perform(
+            async move {
+                web.home(&cookie, &secret, &did)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::SpotifyHomeLoaded,
+        )
+    }
+
+    fn rebuild_local_home_queues(&mut self) {
+        let mut seen_recent = HashSet::new();
+        let mut recent_tracks = Vec::new();
+        for r in &self.stats.recent_plays {
+            let mut pt = PlayableTrack::new(r.title.clone(), r.artist.clone());
+            pt.album = r.album.clone();
+            pt.artwork_url = r.artwork_url.clone();
+            pt.duration_ms = r.duration_ms.max(0) as u64;
+            let k = pt.queue_key();
+            if seen_recent.insert(k) {
+                recent_tracks.push(pt);
+                if recent_tracks.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        self.home_local_recent = Arc::new(recent_tracks);
+
+        let mut seen_fav = HashSet::new();
+        let mut fav_tracks = Vec::new();
+        for t in &self.stats.rich_tracks {
+            let mut pt = PlayableTrack::new(t.title.clone(), t.artist.clone());
+            pt.album = t.album.clone();
+            pt.artwork_url = t.artwork_url.clone();
+            pt.video_id = t.video_id.clone();
+            pt.duration_ms = t.duration_ms.max(0) as u64;
+            let k = pt.queue_key();
+            if seen_fav.insert(k) {
+                fav_tracks.push(pt);
+                if fav_tracks.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        for t in &self.liked_tracks {
+            if fav_tracks.len() >= 16 {
+                break;
+            }
+            let k = t.queue_key();
+            if seen_fav.insert(k) {
+                fav_tracks.push(t.clone());
+            }
+        }
+        self.home_local_favorites = Arc::new(fav_tracks);
+    }
+
+    fn refresh_home_task(&mut self) -> Task<Message> {
+        self.stats = self.db.get_local_stats_summary_for_range(self.stats_range);
+        self.rebuild_local_home_queues();
+        let mut tasks = self.prefetch_home_artwork(64);
+        if self.prefs.is_spotify_connected() && self.prefs.lw_home_feed_mode != HomeFeedMode::Local
+        {
+            tasks.push(self.load_spotify_home_task());
+        }
+        if self.prefs.lw_home_include_yt && !self.home_loading {
+            self.home_loading = true;
+            let yt = self.innertube.clone();
+            tasks.push(Task::perform(
+                async move { yt.fetch_home().await.map_err(|e| e.to_string()) },
+                Message::HomeLoaded,
+            ));
+        }
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
     }
 
     fn send_now_playing(&self, track: &PlayableTrack) {
@@ -6341,13 +7147,13 @@ impl LastWaveApp {
         self.artwork_inflight.insert(u.clone());
         let fetch_url = compact_artwork_url(&u);
         Some(Task::perform(
-            fetch_artwork_payload(u, fetch_url, 112),
+            fetch_artwork_payload(u, fetch_url, 88),
             |(k, p)| Message::ArtworkLoaded(k, p),
         ))
     }
 
     /// Fetches a high-resolution cover (`512px` max) for the single active hero/NowPlaying slot,
-    /// backed by the same atomic SHA-1 disk cache so list thumbnails stay lightweight (`112px`).
+    /// backed by the same atomic SHA-1 disk cache so list thumbnails stay lightweight (`88px`).
     fn maybe_fetch_hero_artwork(&mut self, url: &str) -> Option<Task<Message>> {
         let u = url.trim().to_string();
         if u.is_empty()
@@ -6364,27 +7170,193 @@ impl LastWaveApp {
         ))
     }
 
-    fn trim_artwork_cache(&mut self, max_keep: usize) {
-        let active_url = self
-            .snap
-            .current
-            .as_ref()
-            .map(|t| t.artwork_url.trim().to_string())
-            .filter(|u| !u.is_empty());
-        let protected_playlists: HashSet<String> = if max_keep >= 16 {
-            self.playlists
-                .iter()
-                .take(24)
-                .filter_map(|pl| {
-                    pl.tracks
+    fn collect_protected_artwork_urls(&self) -> HashSet<String> {
+        let mut keep = HashSet::new();
+        if let Some(cur) = &self.snap.current {
+            let u = self.resolved_track_artwork(cur);
+            if !u.is_empty() {
+                keep.insert(u.to_string());
+            }
+        }
+        for idx in self.audio.upcoming_indices().into_iter().take(16) {
+            if let Some(t) = self.snap.queue.get(idx) {
+                let u = self.resolved_track_artwork(t);
+                if !u.is_empty() {
+                    keep.insert(u.to_string());
+                }
+            }
+        }
+        for pl in self.playlists.iter().take(16) {
+            let u = self.resolved_playlist_cover(pl);
+            if !u.is_empty() {
+                keep.insert(u.to_string());
+            }
+        }
+        match &self.detail {
+            DetailView::Album(a) => {
+                if !a.artwork_url.trim().is_empty() {
+                    keep.insert(a.artwork_url.trim().to_string());
+                }
+                for t in a.tracks.iter().take(24) {
+                    let u = self.resolved_track_artwork(t);
+                    if !u.is_empty() {
+                        keep.insert(u.to_string());
+                    }
+                }
+            }
+            DetailView::Playlist(p) => {
+                if !p.artwork_url.trim().is_empty() {
+                    keep.insert(p.artwork_url.trim().to_string());
+                }
+                for t in p.tracks.iter().take(24) {
+                    let u = self.resolved_track_artwork(t);
+                    if !u.is_empty() {
+                        keep.insert(u.to_string());
+                    }
+                }
+            }
+            DetailView::SavedPlaylist(id) => {
+                if let Some(pl) = self.playlists.iter().find(|p| p.id == *id) {
+                    for t in pl.tracks.iter().take(24) {
+                        let u = self.resolved_track_artwork(t);
+                        if !u.is_empty() {
+                            keep.insert(u.to_string());
+                        }
+                    }
+                }
+            }
+            DetailView::Artist(a) => {
+                if !a.artwork_url.trim().is_empty() {
+                    keep.insert(a.artwork_url.trim().to_string());
+                }
+                for t in a.songs.iter().take(16) {
+                    let u = self.resolved_track_artwork(t);
+                    if !u.is_empty() {
+                        keep.insert(u.to_string());
+                    }
+                }
+                for e in a
+                    .albums
+                    .iter()
+                    .chain(a.singles.iter())
+                    .chain(a.related_artists.iter())
+                    .take(16)
+                {
+                    if !e.artwork_url.trim().is_empty() {
+                        keep.insert(e.artwork_url.trim().to_string());
+                    }
+                }
+            }
+            DetailView::None => match self.nav {
+                NavDestination::Home => {
+                    let mut budget = 32usize;
+                    for sec in self.spotify_home_sections.iter().take(4) {
+                        for item in sec.items.iter().take(6) {
+                            if budget == 0 {
+                                break;
+                            }
+                            if !item.artwork_url.trim().is_empty()
+                                && keep.insert(item.artwork_url.trim().to_string())
+                            {
+                                budget -= 1;
+                            }
+                        }
+                    }
+                    for t in self
+                        .home_local_recent
                         .iter()
-                        .map(|t| t.artwork_url.trim().to_string())
-                        .find(|u| !u.is_empty())
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
+                        .take(12)
+                        .chain(self.home_local_favorites.iter().take(8))
+                    {
+                        if budget == 0 {
+                            break;
+                        }
+                        let u = self.resolved_track_artwork(t);
+                        if !u.is_empty() && keep.insert(u.to_string()) {
+                            budget -= 1;
+                        }
+                    }
+                    if self.prefs.lw_home_include_yt {
+                        for s in self.home_shelves.iter().take(3) {
+                            for t in s.tracks.iter().take(6).chain(s.track_cards.iter().take(6)) {
+                                if budget == 0 {
+                                    break;
+                                }
+                                let u = self.resolved_track_artwork(t);
+                                if !u.is_empty() && keep.insert(u.to_string()) {
+                                    budget -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                NavDestination::Search => {
+                    for t in self.search_results.songs.iter().take(24) {
+                        let u = self.resolved_track_artwork(t);
+                        if !u.is_empty() {
+                            keep.insert(u.to_string());
+                        }
+                    }
+                    for e in self.search_results.entities.iter().take(16) {
+                        if !e.artwork_url.trim().is_empty() {
+                            keep.insert(e.artwork_url.trim().to_string());
+                        }
+                    }
+                }
+                NavDestination::LikedSongs => {
+                    for t in self.liked_tracks.iter().take(24) {
+                        let u = self.resolved_track_artwork(t);
+                        if !u.is_empty() {
+                            keep.insert(u.to_string());
+                        }
+                    }
+                }
+                NavDestination::Library => {
+                    for t in self.downloaded_queue.iter().take(16).chain(self.local_queue.iter().take(16)) {
+                        let u = self.resolved_track_artwork(t);
+                        if !u.is_empty() {
+                            keep.insert(u.to_string());
+                        }
+                    }
+                    for pl in self.playlists.iter().take(12) {
+                        let mut c = 0usize;
+                        for t in &pl.tracks {
+                            let u = self.resolved_track_artwork(t);
+                            if !u.is_empty() && keep.insert(u.to_string()) {
+                                c += 1;
+                                if c >= 4 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                NavDestination::Stats => {
+                    for u in self
+                        .stats
+                        .rich_tracks
+                        .iter()
+                        .take(12)
+                        .map(|t| t.artwork_url.as_str())
+                        .chain(self.stats.rich_artists.iter().take(10).map(|a| a.artwork_url.as_str()))
+                        .chain(self.stats.recent_plays.iter().take(8).map(|rp| rp.artwork_url.as_str()))
+                    {
+                        if !u.trim().is_empty() {
+                            keep.insert(u.trim().to_string());
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+        keep
+    }
+
+    fn trim_artwork_cache(&mut self, max_keep: usize) {
+        if self.artwork_cache.len() <= max_keep {
+            return;
+        }
+        let protected = self.collect_protected_artwork_urls();
         let mut guard = 0;
         let max_iters = self.artwork_order.len().saturating_add(4);
         while self.artwork_cache.len() > max_keep && guard < max_iters {
@@ -6392,13 +7364,14 @@ impl LastWaveApp {
             let Some(oldest) = self.artwork_order.pop_front() else {
                 break;
             };
-            if active_url.as_deref() == Some(oldest.as_str())
-                || protected_playlists.contains(&oldest)
-            {
+            if protected.contains(&oldest) {
                 self.artwork_order.push_back(oldest);
                 continue;
             }
             self.artwork_cache.remove(&oldest);
+        }
+        if self.artwork_cache.capacity() > self.artwork_cache.len() * 2 + 32 {
+            self.artwork_cache.shrink_to_fit();
         }
     }
 
@@ -6607,9 +7580,75 @@ impl LastWaveApp {
             .unwrap_or(0)
     }
 
+    fn jam_track_to_playable(track: &JamTrack) -> PlayableTrack {
+        let is_yt_id = track.id.len() == 11
+            && track
+                .id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+        PlayableTrack {
+            album: track.album.clone().unwrap_or_default(),
+            artwork_url: track.artwork_url.clone().unwrap_or_default(),
+            video_id: if is_yt_id { track.id.clone() } else { String::new() },
+            duration_ms: track.duration_ms.unwrap_or(0).max(0) as u64,
+            ..PlayableTrack::new(track.title.clone(), track.artist.clone())
+        }
+    }
+
+    fn jam_queue_key(tracks: &[PlayableTrack]) -> String {
+        tracks
+            .iter()
+            .map(|t| t.queue_key())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    /// Publishes the Host's exact Up Next queue (honoring shuffle/order via `upcoming_indices`)
+    /// immediately whenever queue state mutates.
+    fn sync_jam_queue_now(&mut self) {
+        if self.jam_snap.phase != JamPhase::Active || !self.jam_snap.can_control() {
+            return;
+        }
+        let upcoming: Vec<PlayableTrack> = self
+            .audio
+            .upcoming_indices()
+            .into_iter()
+            .filter_map(|idx| self.snap.queue.get(idx).cloned())
+            .take(5)
+            .collect();
+        let qkey = Self::jam_queue_key(&upcoming);
+        if qkey != self.jam_last_queue_key {
+            self.jam_last_queue_key = qkey;
+            self.jam.broadcast_queue(&upcoming);
+        }
+    }
+
+    /// Keeps a non-host participant's local AudioEngine queue aligned with `jam_snap.queue`
+    /// so their Queue drawer matches `"UP NEXT IN ROOM"` and never diverges to stale local tracks.
+    fn sync_local_queue_with_jam(&mut self, current_track: PlayableTrack) -> Vec<Task<Message>> {
+        let jam_upcoming: Vec<PlayableTrack> = self
+            .jam_snap
+            .queue
+            .iter()
+            .map(Self::jam_track_to_playable)
+            .collect();
+        let qkey = Self::jam_queue_key(&jam_upcoming);
+        self.jam_last_queue_key = qkey;
+        let mut full = Vec::with_capacity(1 + jam_upcoming.len());
+        full.push(current_track);
+        full.extend(jam_upcoming);
+        self.audio.set_queue(full, 0);
+        self.sync_snap_queue();
+        self.refresh_snap();
+        self.prefetch_upcoming_queue_artwork(12)
+    }
+
     fn tick_jam_sync(&mut self) -> Option<Task<Message>> {
+        let mut snap_changed = false;
         if let Some(updated) = self.jam.poll_snapshot_if_changed(&mut self.jam_version) {
             self.jam_snap = updated;
+            snap_changed = true;
+            self.sync_discord_presence();
         }
         if self.jam_snap.phase != JamPhase::Active && self.pending_jam_seek_ms.is_none() {
             return None;
@@ -6659,22 +7698,24 @@ impl LastWaveApp {
             };
         }
 
-        // Publish main host's upcoming 5 tracks whenever queue changes
-        if self.jam_snap.is_main_host() && !self.snap.queue.is_empty() {
-            let start = self.snap.queue_index + 1;
-            let upcoming: Vec<PlayableTrack> = if start < self.snap.queue.len() {
-                self.snap.queue[start..].iter().take(5).cloned().collect()
-            } else {
-                Vec::new()
-            };
-            let qkey = upcoming
+        if self.jam_snap.is_main_host() && !snap_changed && now >= self.jam_quiet_until_ms {
+            self.sync_jam_queue_now();
+        } else if !self.jam_snap.is_main_host() && snap_changed {
+            let jam_upcoming: Vec<PlayableTrack> = self
+                .jam_snap
+                .queue
                 .iter()
-                .map(|t| t.queue_key())
-                .collect::<Vec<_>>()
-                .join("|");
+                .map(Self::jam_track_to_playable)
+                .collect();
+            let qkey = Self::jam_queue_key(&jam_upcoming);
             if qkey != self.jam_last_queue_key {
                 self.jam_last_queue_key = qkey;
-                self.jam.broadcast_queue(&upcoming);
+                if self.snap.current.is_some() {
+                    self.audio.replace_upcoming(jam_upcoming);
+                    self.sync_snap_queue();
+                    self.refresh_snap();
+                    tasks.extend(self.prefetch_upcoming_queue_artwork(12));
+                }
             }
         }
 
@@ -6870,6 +7911,38 @@ impl LastWaveApp {
                     .clone()
                     .and_then(|t| self.apply_jam_track(t, *is_playing, target))
             }
+            JamRemote::Queue {
+                queue,
+                from_user_id,
+            } => {
+                if from_user_id.as_deref() == Some(my_uid) {
+                    return None;
+                }
+                let allow_remote_queue = !self.jam_snap.is_main_host()
+                    || self.jam_snap.room_mode == JAM_MODE_COLLABORATIVE;
+                if !allow_remote_queue {
+                    return None;
+                }
+                let jam_upcoming: Vec<PlayableTrack> =
+                    queue.iter().map(Self::jam_track_to_playable).collect();
+                let qkey = Self::jam_queue_key(&jam_upcoming);
+                if qkey != self.jam_last_queue_key {
+                    self.jam_last_queue_key = qkey;
+                    self.jam_quiet_until_ms = now + 1000;
+                    if self.snap.current.is_some() {
+                        self.audio.replace_upcoming(jam_upcoming);
+                        self.sync_snap_queue();
+                        self.refresh_snap();
+                        let tasks = self.prefetch_upcoming_queue_artwork(12);
+                        return if tasks.is_empty() {
+                            None
+                        } else {
+                            Some(Task::batch(tasks))
+                        };
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -6921,16 +7994,11 @@ impl LastWaveApp {
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
 
         if is_yt_id {
-            let pt = PlayableTrack {
-                album: track.album.unwrap_or_default(),
-                artwork_url: track.artwork_url.unwrap_or_default(),
-                video_id: track.id,
-                duration_ms: track.duration_ms.unwrap_or(0).max(0) as u64,
-                ..PlayableTrack::new(track.title, track.artist)
-            };
+            let pt = Self::jam_track_to_playable(&track);
             self.pending_jam_seek_ms = Some((pt.queue_key(), pos_ms, !is_playing));
-            self.audio.set_queue(vec![pt.clone()], 0);
-            return Some(self.start_playing_track(pt));
+            let mut tasks = self.sync_local_queue_with_jam(pt.clone());
+            tasks.push(self.start_playing_track(pt));
+            return Some(Task::batch(tasks));
         }
 
         if !track.title.is_empty() {
@@ -7041,6 +8109,23 @@ async fn fetch_artwork_payload(
     fetch_url: String,
     max_px: u32,
 ) -> (String, Option<ArtworkPayload>) {
+    // Support local custom uploaded cover files cleanly without hitting HTTP or disk cache duplication
+    if !fetch_url.starts_with("http://") && !fetch_url.starts_with("https://") {
+        let path = std::path::PathBuf::from(&fetch_url);
+        let payload = if let Ok(bytes) = tokio::fs::read(&path).await {
+            if bytes.is_empty() {
+                None
+            } else {
+                tokio::task::spawn_blocking(move || downscale_artwork_to(bytes, max_px))
+                    .await
+                    .ok()
+            }
+        } else {
+            None
+        };
+        return (key, payload);
+    }
+
     let disk_path = artwork_disk_cache_dir().map(|dir| artwork_disk_path(&dir, &fetch_url));
     if let Some(ref path) = disk_path {
         if let Ok(cached) = tokio::fs::read(path).await {
@@ -7162,6 +8247,70 @@ fn downscale_artwork_to(bytes: Vec<u8>, max_px: u32) -> ArtworkPayload {
         return ArtworkPayload::Rgba(rgba.width(), rgba.height(), rgba.into_raw());
     }
     ArtworkPayload::Bytes(bytes)
+}
+
+fn short_key_hash(raw: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let hex_str = hex::encode(Sha1::digest(raw.as_bytes()));
+    hex_str.chars().take(12).collect()
+}
+
+fn custom_covers_dir() -> Option<std::path::PathBuf> {
+    directories::ProjectDirs::from("app", "rustwave", "RustWave")
+        .map(|d| d.data_local_dir().join("custom_covers"))
+}
+
+async fn pick_and_copy_custom_cover(slug: &str) -> Result<Option<String>, String> {
+    let output = tokio::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Choose Custom Cover",
+            "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.bmp *.gif *.PNG *.JPG *.JPEG *.WEBP",
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to open file picker (zenity): {e}"))?;
+
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if picked.is_empty() {
+        return Ok(None);
+    }
+
+    let src_path = std::path::PathBuf::from(&picked);
+    let slug = slug.to_string();
+    tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&src_path)
+            .map_err(|e| format!("Could not read selected image: {e}"))?;
+        if image::load_from_memory(&bytes).is_err() {
+            return Err("Selected file is not a valid image.".to_string());
+        }
+        let dir = custom_covers_dir()
+            .ok_or_else(|| "Could not resolve local data directory".to_string())?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create covers folder: {e}"))?;
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("png");
+        let epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let safe_slug: String = slug
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let dest = dir.join(format!("{safe_slug}_{epoch_ms}.{ext}"));
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| format!("Failed to save custom cover: {e}"))?;
+        Ok(Some(dest.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| format!("Cover import task failed: {e}"))?
 }
 
 #[cfg(test)]
