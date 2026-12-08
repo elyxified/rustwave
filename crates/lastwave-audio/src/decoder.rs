@@ -17,10 +17,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 const MAX_PCM_BYTES: usize = 1024 * 1024;
-const MAX_PREFETCH_BYTES: usize = 768 * 1024;
-const WINDOW_LOOKBEHIND_BYTES: u64 = 256 * 1024;
-const WINDOW_SLIDE_TRIGGER_BYTES: u64 = 512 * 1024;
-const MAX_BYTE_BUF_CAP: usize = 1536 * 1024;
+const MAX_PREFETCH_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DecodedAudio {
@@ -95,12 +92,8 @@ impl StreamingPcm {
 
 struct ByteBufferState {
     buf: Vec<u8>,
-    window_start: u64,
     decoder_pos: u64,
     total_len: Option<u64>,
-    range_seekable: bool,
-    pending_seek: Option<u64>,
-    stream_gen: u64,
     eof: bool,
     error: Option<String>,
     aborted: bool,
@@ -118,12 +111,8 @@ impl ProgressiveByteStream {
         let shared = Arc::new((
             Mutex::new(ByteBufferState {
                 buf: Vec::new(),
-                window_start: 0,
                 decoder_pos: 0,
                 total_len,
-                range_seekable: false,
-                pending_seek: None,
-                stream_gen: 0,
                 eof: false,
                 error: None,
                 aborted: false,
@@ -158,74 +147,20 @@ impl ProgressiveByteWriter {
         cv.notify_all();
     }
 
-    pub fn set_range_seekable(&self, seekable: bool) {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        st.range_seekable = seekable;
-        cv.notify_all();
-    }
-
-    pub fn current_gen(&self) -> u64 {
-        self.shared.0.lock().unwrap().stream_gen
-    }
-
-    pub fn take_seek(&self) -> Option<(u64, u64)> {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        let pos = st.pending_seek.take()?;
-        st.buf = Vec::new();
-        st.window_start = pos;
-        st.decoder_pos = pos;
-        st.eof = false;
-        cv.notify_all();
-        Some((pos, st.stream_gen))
-    }
-
     pub fn push(&self, chunk: &[u8]) {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap();
-        if !st.aborted && st.pending_seek.is_none() {
+        if !st.aborted {
             st.buf.extend_from_slice(chunk);
         }
         cv.notify_all();
-    }
-
-    pub fn push_for_gen(&self, expected_gen: u64, chunk: &[u8]) -> bool {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        if st.aborted || st.stream_gen != expected_gen || st.pending_seek.is_some() {
-            return false;
-        }
-        st.buf.extend_from_slice(chunk);
-        cv.notify_all();
-        true
     }
 
     pub fn finish(&self) {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap();
         st.eof = true;
-        if st.range_seekable && st.buf.capacity() > MAX_BYTE_BUF_CAP {
-            st.buf.shrink_to(MAX_BYTE_BUF_CAP.max(st.buf.len()));
-        } else {
-            st.buf.shrink_to_fit();
-        }
-        cv.notify_all();
-        self.window_notify.notify_waiters();
-    }
-
-    pub fn finish_for_gen(&self, expected_gen: u64) {
-        let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        if st.stream_gen != expected_gen || st.pending_seek.is_some() {
-            return;
-        }
-        st.eof = true;
-        if st.range_seekable && st.buf.capacity() > MAX_BYTE_BUF_CAP {
-            st.buf.shrink_to(MAX_BYTE_BUF_CAP.max(st.buf.len()));
-        } else {
-            st.buf.shrink_to_fit();
-        }
+        st.buf.shrink_to_fit();
         cv.notify_all();
         self.window_notify.notify_waiters();
     }
@@ -244,7 +179,6 @@ impl ProgressiveByteWriter {
         let mut st = lock.lock().unwrap();
         st.aborted = true;
         st.eof = true;
-        st.pending_seek = None;
         st.buf = Vec::new();
         cv.notify_all();
         self.window_notify.notify_waiters();
@@ -261,38 +195,9 @@ impl ProgressiveByteWriter {
             notified.as_mut().enable();
             {
                 let st = self.shared.0.lock().unwrap();
-                let rel_dec = st.decoder_pos.saturating_sub(st.window_start) as usize;
-                let buffered_ahead = st.buf.len().saturating_sub(rel_dec);
-                if st.aborted
-                    || st.pending_seek.is_some()
-                    || (st.eof && st.pending_seek.is_none())
-                    || buffered_ahead < MAX_PREFETCH_BYTES
-                {
+                let buffered_ahead = st.buf.len().saturating_sub(st.decoder_pos as usize);
+                if st.aborted || st.eof || buffered_ahead < MAX_PREFETCH_BYTES {
                     return;
-                }
-            }
-            notified.await;
-        }
-    }
-
-    pub async fn wait_for_seek_or_abort(&self) -> Option<(u64, u64)> {
-        loop {
-            let notified = self.window_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let (lock, cv) = &*self.shared;
-                let mut st = lock.lock().unwrap();
-                if st.aborted {
-                    return None;
-                }
-                if let Some(pos) = st.pending_seek.take() {
-                    st.buf = Vec::new();
-                    st.window_start = pos;
-                    st.decoder_pos = pos;
-                    st.eof = false;
-                    cv.notify_all();
-                    return Some((pos, st.stream_gen));
                 }
             }
             notified.await;
@@ -308,66 +213,24 @@ impl Read for ProgressiveByteStream {
             if st.aborted {
                 return Ok(0);
             }
-            if st.pending_seek.is_none()
-                && st.range_seekable
-                && (self.pos < st.window_start
-                    || (st.eof
-                        && st
-                            .total_len
-                            .is_some_and(|tot| self.pos < tot && (self.pos - st.window_start) as usize >= st.buf.len())))
-            {
-                let target = self.pos;
-                st.buf = Vec::new();
-                st.window_start = target;
-                st.decoder_pos = target;
-                st.eof = false;
-                st.pending_seek = Some(target);
-                st.stream_gen = st.stream_gen.wrapping_add(1);
-                self.window_notify.notify_waiters();
-            }
-            if st.pending_seek.is_some() {
-                st = cv.wait(st).unwrap();
-                continue;
-            }
             if let Some(ref err) = st.error {
-                let end_abs = st.window_start + st.buf.len() as u64;
-                if self.pos >= end_abs {
+                if self.pos as usize >= st.buf.len() {
                     return Err(std::io::Error::new(std::io::ErrorKind::Other, err.clone()));
                 }
             }
-            if self.pos >= st.window_start {
-                let rel = (self.pos - st.window_start) as usize;
-                if rel < st.buf.len() {
-                    let avail = st.buf.len() - rel;
-                    let n = avail.min(out.len());
-                    out[..n].copy_from_slice(&st.buf[rel..rel + n]);
-                    self.pos += n as u64;
-                    if self.pos > st.decoder_pos {
-                        st.decoder_pos = self.pos;
-                    }
-                    // Slide window on Range-seekable HTTP streams so only ~1 MiB stays in RAM.
-                    if st.range_seekable
-                        && st.decoder_pos > st.window_start + WINDOW_SLIDE_TRIGGER_BYTES
-                    {
-                        let target_start = st.decoder_pos - WINDOW_LOOKBEHIND_BYTES;
-                        let drop_n = (target_start.saturating_sub(st.window_start)) as usize;
-                        let drain_n = drop_n.min(st.buf.len());
-                        if drain_n > 0 {
-                            st.buf.drain(..drain_n);
-                            st.window_start += drain_n as u64;
-                            if st.buf.capacity() > MAX_BYTE_BUF_CAP
-                                && st.buf.len() <= MAX_BYTE_BUF_CAP
-                            {
-                                st.buf.shrink_to(MAX_BYTE_BUF_CAP);
-                            }
-                        }
-                    }
-                    let rel_dec = st.decoder_pos.saturating_sub(st.window_start) as usize;
-                    if st.buf.len().saturating_sub(rel_dec) < MAX_PREFETCH_BYTES {
-                        self.window_notify.notify_waiters();
-                    }
-                    return Ok(n);
+            let pos = self.pos as usize;
+            if pos < st.buf.len() {
+                let avail = st.buf.len() - pos;
+                let n = avail.min(out.len());
+                out[..n].copy_from_slice(&st.buf[pos..pos + n]);
+                self.pos += n as u64;
+                if self.pos > st.decoder_pos {
+                    st.decoder_pos = self.pos;
                 }
+                if st.buf.len().saturating_sub(st.decoder_pos as usize) < MAX_PREFETCH_BYTES {
+                    self.window_notify.notify_waiters();
+                }
+                return Ok(n);
             }
             if st.eof {
                 return Ok(0);
@@ -381,9 +244,7 @@ impl Seek for ProgressiveByteStream {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let (lock, _) = &*self.shared;
         let mut st = lock.lock().unwrap();
-        let base_len = st
-            .total_len
-            .unwrap_or_else(|| st.window_start + st.buf.len() as u64) as i64;
+        let base_len = st.total_len.unwrap_or(st.buf.len() as u64) as i64;
         let next: i64 = match pos {
             SeekFrom::Start(offset) => offset as i64,
             SeekFrom::Current(delta) => self.pos as i64 + delta,
@@ -395,21 +256,8 @@ impl Seek for ProgressiveByteStream {
                 "negative seek",
             ));
         }
-        let target = next as u64;
-        self.pos = target;
-        let end_abs = st.window_start + st.buf.len() as u64;
-        if target >= st.window_start && target <= end_abs {
-            st.decoder_pos = target;
-        } else if st.range_seekable {
-            st.buf = Vec::new();
-            st.window_start = target;
-            st.decoder_pos = target;
-            st.eof = false;
-            st.pending_seek = Some(target);
-            st.stream_gen = st.stream_gen.wrapping_add(1);
-        } else {
-            st.decoder_pos = target;
-        }
+        self.pos = next as u64;
+        st.decoder_pos = self.pos;
         self.window_notify.notify_waiters();
         Ok(self.pos)
     }
@@ -614,9 +462,6 @@ where
                 if let Some(cb) = ready_cb.take() {
                     cb(Arc::clone(&pcm));
                 }
-                pending_samples.clear();
-                pending_samples.shrink_to_fit();
-                sample_buf = None;
                 // Wait cleanly at EOF so user can still scrub backward without keeping huge PCM in RAM.
                 while !cancel.load(Ordering::Relaxed) && pcm.seek_request_ms.load(Ordering::Acquire) < 0
                 {
@@ -687,8 +532,7 @@ where
     Ok(())
 }
 
-/// Fetches an HTTP audio stream in sliding `Range` chunks into `ProgressiveByteWriter`,
-/// supporting transparent seek restarts when playback scrubs outside the active byte window.
+/// Fetches an HTTP audio stream in 1 MiB `Range` chunks into `ProgressiveByteWriter`.
 pub async fn stream_http_chunks(
     url: String,
     headers: HashMap<String, String>,
@@ -698,7 +542,6 @@ pub async fn stream_http_chunks(
 
     let chunk_size: u64 = 384 * 1024;
     let mut offset: u64 = 0;
-    let mut cur_gen = writer.current_gen();
 
     let mut first_req = client.get(&url).header("Range", format!("bytes=0-{}", chunk_size - 1));
     for (k, v) in &headers {
@@ -714,7 +557,6 @@ pub async fn stream_http_chunks(
 
     if first_resp.status() == reqwest::StatusCode::OK {
         // Server ignored Range and returned the full body stream.
-        writer.set_range_seekable(false);
         writer.set_total_len(first_resp.content_length());
         while let Some(chunk) = first_resp.chunk().await? {
             if writer.is_aborted() {
@@ -727,89 +569,40 @@ pub async fn stream_http_chunks(
         return Ok(());
     }
 
-    // 206 Partial Content: parse Content-Range: bytes 0-393215/3449447
+    // 206 Partial Content: parse Content-Range: bytes 0-1048575/3449447
     let total_len = first_resp
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.rsplit('/').next())
         .and_then(|n| n.parse::<u64>().ok());
-    writer.set_range_seekable(true);
     writer.set_total_len(total_len);
 
     while let Some(chunk) = first_resp.chunk().await? {
         if writer.is_aborted() {
             return Ok(());
         }
-        if let Some((seek_pos, gen)) = writer.take_seek() {
-            offset = seek_pos;
-            cur_gen = gen;
-            break;
-        }
-        if !chunk.is_empty() && writer.push_for_gen(cur_gen, &chunk) {
-            offset += chunk.len() as u64;
-        }
+        offset += chunk.len() as u64;
+        writer.push(&chunk);
     }
-    drop(first_resp);
 
-    loop {
-        if writer.is_aborted() {
-            return Ok(());
-        }
-        if let Some((seek_pos, gen)) = writer.take_seek() {
-            offset = seek_pos;
-            cur_gen = gen;
-        }
-        if total_len.is_some_and(|tot| offset >= tot) {
-            writer.finish_for_gen(cur_gen);
-            match writer.wait_for_seek_or_abort().await {
-                Some((seek_pos, gen)) => {
-                    offset = seek_pos;
-                    cur_gen = gen;
-                    continue;
-                }
-                None => return Ok(()),
-            }
-        }
+    while total_len.map(|tot| offset < tot).unwrap_or(true) {
         writer.wait_for_window().await;
         if writer.is_aborted() {
             return Ok(());
         }
-        if let Some((seek_pos, gen)) = writer.take_seek() {
-            offset = seek_pos;
-            cur_gen = gen;
-            continue;
-        }
-
-        let end = match total_len {
-            Some(tot) if tot > offset => (offset + chunk_size - 1).min(tot - 1),
-            _ => offset + chunk_size - 1,
-        };
+        let end = offset + chunk_size - 1;
         let mut resp_opt = None;
         let mut last_err = None;
         for attempt in 0..2 {
-            if let Some((seek_pos, gen)) = writer.take_seek() {
-                offset = seek_pos;
-                cur_gen = gen;
-                break;
-            }
             let mut req = client.get(&url).header("Range", format!("bytes={offset}-{end}"));
             for (k, v) in &headers {
                 req = req.header(k, v);
             }
             match req.send().await {
                 Ok(resp) if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
-                    writer.finish_for_gen(cur_gen);
-                    match writer.wait_for_seek_or_abort().await {
-                        Some((seek_pos, gen)) => {
-                            offset = seek_pos;
-                            cur_gen = gen;
-                            resp_opt = None;
-                            last_err = None;
-                            break;
-                        }
-                        None => return Ok(()),
-                    }
+                    writer.finish();
+                    return Ok(());
                 }
                 Ok(resp) if resp.status().is_success() => {
                     resp_opt = Some(resp);
@@ -826,9 +619,6 @@ pub async fn stream_http_chunks(
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
         }
-        if resp_opt.is_none() && last_err.is_none() {
-            continue;
-        }
         let mut stream_resp = match resp_opt {
             Some(r) => r,
             None => {
@@ -838,38 +628,23 @@ pub async fn stream_http_chunks(
             }
         };
         let mut got_any = false;
-        let mut sought = false;
         while let Some(chunk) = stream_resp.chunk().await? {
             if writer.is_aborted() {
                 return Ok(());
             }
-            if let Some((seek_pos, gen)) = writer.take_seek() {
-                offset = seek_pos;
-                cur_gen = gen;
-                sought = true;
-                break;
-            }
             if !chunk.is_empty() {
-                if writer.push_for_gen(cur_gen, &chunk) {
-                    got_any = true;
-                    offset += chunk.len() as u64;
-                }
+                got_any = true;
+                offset += chunk.len() as u64;
+                writer.push(&chunk);
             }
-        }
-        if sought {
-            continue;
         }
         if !got_any {
-            writer.finish_for_gen(cur_gen);
-            match writer.wait_for_seek_or_abort().await {
-                Some((seek_pos, gen)) => {
-                    offset = seek_pos;
-                    cur_gen = gen;
-                }
-                None => return Ok(()),
-            }
+            break;
         }
     }
+
+    writer.finish();
+    Ok(())
 }
 
 fn decode_mss_full(mss: MediaSourceStream, hint: Hint) -> Result<DecodedAudio> {
@@ -989,38 +764,6 @@ mod unit_tests {
         pcm.seek_request_ms.store(12_000, Ordering::Release);
         pcm.wake_decoder();
         assert_eq!(pcm.seek_request_ms.load(Ordering::Acquire), 12_000);
-    }
-
-    #[test]
-    fn progressive_byte_stream_slides_window_and_triggers_range_seek() {
-        let (mut stream, writer) = ProgressiveByteStream::new(Some(2 * 1024 * 1024));
-        writer.set_range_seekable(true);
-        let block = vec![0x5Au8; 768 * 1024];
-        writer.push(&block);
-
-        let mut scratch = vec![0u8; 64 * 1024];
-        for _ in 0..10 {
-            let n = stream.read(&mut scratch).unwrap();
-            assert_eq!(n, scratch.len());
-        }
-        {
-            let st = stream.shared.0.lock().unwrap();
-            assert!(
-                st.window_start > 0,
-                "expected byte window to slide once decoder passed 512 KiB"
-            );
-            assert!(
-                st.buf.len() <= 512 * 1024,
-                "expected retained lookbehind + ahead to stay bounded, got {}",
-                st.buf.len()
-            );
-        }
-
-        // Seeking backward before window_start must request an HTTP Range restart.
-        let pos = stream.seek(SeekFrom::Start(4096)).unwrap();
-        assert_eq!(pos, 4096);
-        let req = writer.take_seek().expect("pending Range seek");
-        assert_eq!(req.0, 4096);
     }
 }
 

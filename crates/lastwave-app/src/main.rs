@@ -182,8 +182,7 @@ impl iced::Executor for LeanTokioExecutor {
     fn new() -> Result<Self, std::io::Error> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(2)
-            .thread_keep_alive(Duration::from_secs(3))
+            .max_blocking_threads(3)
             .thread_stack_size(512 * 1024)
             .thread_name("rw-io")
             .enable_all()
@@ -206,14 +205,13 @@ fn tune_glibc_arenas() {
     unsafe extern "C" {
         fn mallopt(param: i32, value: i32) -> i32;
     }
-    // M_MMAP_THRESHOLD = -3: keep allocations >= 32 KiB on direct mmap/munmap and disable
+    // M_MMAP_THRESHOLD = -3: keep allocations >= 64 KiB on direct mmap/munmap and disable
     // glibc's dynamic mmap threshold scaling (which otherwise rises to 32 MiB and retains
     // freed 4-16 MiB audio/image buffers in RSS). M_TRIM_THRESHOLD = -4; M_ARENA_MAX = -8.
-    // Single arena keeps malloc_trim effective without multi-MiB per-thread subheaps.
     unsafe {
-        let _ = mallopt(-3, 32 * 1024);
-        let _ = mallopt(-4, 32 * 1024);
-        let _ = mallopt(-8, 1);
+        let _ = mallopt(-3, 64 * 1024);
+        let _ = mallopt(-4, 64 * 1024);
+        let _ = mallopt(-8, 2);
     }
 }
 
@@ -1955,7 +1953,7 @@ impl LastWaveApp {
                         self.db.checkpoint_wal();
                         trim_glibc_heap();
                     }
-                    if !self.idle_hibernated && elapsed >= Duration::from_secs(45) {
+                    if !self.idle_hibernated && elapsed >= Duration::from_secs(90) {
                         self.idle_hibernated = true;
                         if let Some(pos_ms) = self.audio.release_paused_buffers() {
                             if let Some(track) = self.snap.current.clone() {
@@ -5429,28 +5427,8 @@ impl LastWaveApp {
                 self.hero_artwork = None;
             }
         }
-        if !matches!(self.detail, DetailView::Artist(_)) {
-            self.artist_banner = None;
-        }
         if self.right_panel != RightPanelKind::Equalizer {
             self.eq_curve_cache.clear();
-        }
-        if self.prefs.lw_home_feed_mode == HomeFeedMode::Spotify
-            && !self.prefs.lw_home_include_yt
-            && !self.home_shelves.is_empty()
-        {
-            self.home_shelves.clear();
-            self.home_shelves.shrink_to_fit();
-            self.home_shelf_queues.clear();
-            self.home_shelf_queues.shrink_to_fit();
-        } else if self.prefs.lw_home_feed_mode == HomeFeedMode::YouTube
-            && !self.spotify_home_sections.is_empty()
-        {
-            self.spotify_home_sections.clear();
-            self.spotify_home_sections.shrink_to_fit();
-        }
-        if self.radio_seeds.len() > 64 {
-            self.radio_seeds.clear();
         }
         self.db.checkpoint_wal();
         trim_glibc_heap();
@@ -5580,9 +5558,6 @@ impl LastWaveApp {
         }
         self.nav = dest;
         self.now_playing_menu_open = false;
-        if self.nav != NavDestination::NowPlaying && matches!(self.detail, DetailView::None) {
-            self.hero_artwork = None;
-        }
         self.sync_detail_queue();
         trim_glibc_heap();
     }
